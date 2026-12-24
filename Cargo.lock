@@ -293,6 +293,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "cyder-can-utils"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bincode",
+ "clap",
+ "crosscan",
+ "ctrlc",
+ "env_logger",
+ "futures",
+ "libc",
+ "libloading",
+ "libusb1-sys",
+ "log",
+ "memchr",
+ "mpsc",
+ "peak-can-sys",
+ "ringbuf",
+ "serde",
+ "serde_json",
+ "serialport",
+ "tokio",
+ "tokio-serial",
+]
+
+[[package]]
 name = "dashmap"
 version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1331,33 +1358,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0562428422c63773dad2c345a1882263bbf4d65cf3f42e90921f787ef5ad58e7"
 dependencies = [
  "wit-bindgen",
-]
-
-[[package]]
-name = "win_can_utils"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "bincode",
- "clap",
- "crosscan",
- "ctrlc",
- "env_logger",
- "futures",
- "libc",
- "libloading",
- "libusb1-sys",
- "log",
- "memchr",
- "mpsc",
- "peak-can-sys",
- "ringbuf",
- "serde",
- "serde_json",
- "serialport",
- "tokio",
- "tokio-serial",
 ]
 
 [[package]]
