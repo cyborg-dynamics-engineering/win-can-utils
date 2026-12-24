@@ -1,6 +1,6 @@
-# Windows CAN Utils
+# Cyder CAN Utils
 
-Windows CAN Utils provides a Windows and macOS equivalent of [can-utils](https://github.com/linux-can/can-utils), offering command-line tools to interact with CAN devices via USB-to-CAN adapters.
+Cyder CAN Utils provides a Windows and macOS equivalent of [can-utils](https://github.com/linux-can/can-utils), offering command-line tools to interact with CAN devices via USB-to-CAN adapters.
 
 Currently supported adapters include:
 - **CANable adapters** (best tested with the [DSD Tech SH-C30A](https://www.deshide.com/product-details_SH-C30A.html))  
@@ -9,7 +9,7 @@ Currently supported adapters include:
 > **⚠️ Note:** If this project interests you, check out our related project [CyderVis](https://github.com/cyborg-dynamics-engineering/cyder-vis) for CAN data visualization.
 
 ## Table of Contents
-- [Windows CAN Utils](#windows-can-utils)
+- [Cyder CAN Utils](#cyder-can-utils)
   - [Installation](#installation)
   - [PCAN-Basic Dependency](#pcan-basic-dependency)
   - [Usage](#usage)
@@ -26,7 +26,7 @@ Currently supported adapters include:
 
 ## Installation
 
-1. Download the latest `.msi` installer from the [Releases](https://github.com/Cyborg-Dynamics-Engineering/win-can-utils/releases) page.  
+1. Download the latest `.msi` installer from the [Releases](https://github.com/Cyborg-Dynamics-Engineering/cyder-can-utils/releases) page.
 2. Run the installer and follow the setup prompts.  
 3. If using a PEAK-System adapter, install the optional `PCANBasic.dll` runtime dependency (see [PCAN-Basic Dependency](#pcan-basic-dependency)).  
 
@@ -73,9 +73,9 @@ and servers must run as the same user. IPC names are case insensitive and
 allow 1–40 ASCII letters, digits, underscores and hyphens. Channel and adapter
 reservations prevent competing servers; after a crash, stale sockets are
 replaced when the channel is reopened. Windows continues to use named pipes.
-External clients using the upstream `cross-can` crate need Unix socket
-support to connect on macOS; this repository includes a local client used
-by all three tools and the load-test example. PCAN is currently Windows only.
+Rust clients can use [cross-can](https://github.com/cyborg-dynamics-engineering/cross-can)'s
+`crosscan::mac_can::MacCan` with the same channel name. The socket directory
+keeps its original name for compatibility. PCAN is currently Windows only.
 
 If `--list-adapters` is empty, check System Information → USB. Reconnect the
 adapters directly or try a different hub/cable if macOS cannot see them.
@@ -93,11 +93,11 @@ Other adapters do not require this dependency.
 2. Accept the End User License Agreement (EULA).  
    - Installing or using `PCANBasic.dll` implies acceptance of the terms.  
 3. Extract `PCANBasic.dll` and place it in:  
-   - The same directory as the Windows CAN Utils executables, **or**  
+   - The same directory as the Cyder CAN Utils executables, **or**
    - Any directory included in your system `PATH`.  
-4. Restart Windows CAN Utils processes to ensure the DLL is loaded.  
+4. Restart Cyder CAN Utils processes to ensure the DLL is loaded.
 
-> **Disclaimer:** Windows CAN Utils is not affiliated with or endorsed by PEAK-System Technik GmbH. Ensure compliance with their license terms.
+> **Disclaimer:** Cyder CAN Utils is not affiliated with or endorsed by PEAK-System Technik GmbH. Ensure compliance with their license terms.
 
 ## Usage
 
@@ -232,7 +232,7 @@ This may need to be installed manually, especially when in bootloader mode.
 
 ## License
 
-Windows CAN Utils is dual-licensed under:  
+Cyder CAN Utils is dual-licensed under:
 - [Apache License 2.0](http://www.apache.org/licenses/LICENSE-2.0)  
 - [MIT License](http://opensource.org/licenses/MIT)  
 
@@ -248,7 +248,7 @@ By submitting a contribution, you agree it will be dual-licensed under the same 
 
 ### Install from Source (Cargo)
 ```
-cd win_can_utils
+cd cyder-can-utils
 cargo install --path .
 ```
 
