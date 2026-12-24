@@ -1,8 +1,9 @@
 use clap::{ArgAction, Parser};
-use crosscan::{CanInterface, can::CanFrame, win_can::WindowsCan};
+use crosscan::{CanInterface, can::CanFrame};
 use futures::future::join_all;
 use tokio::task;
 use tokio::time::{Duration, sleep};
+use win_can_utils::ipc::IpcCan;
 
 use std::num::ParseIntError;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -210,7 +211,7 @@ impl Filter {
 pub struct CandumpInterface {
     pub ifname: String,
     pub filters: Vec<Filter>,
-    pub pipe: WindowsCan,
+    pub pipe: IpcCan,
 }
 
 impl CandumpInterface {
@@ -343,11 +344,11 @@ async fn main() -> std::io::Result<()> {
     Ok(())
 }
 
-async fn connect_pipe_retry(channel: &str) -> WindowsCan {
+async fn connect_pipe_retry(channel: &str) -> IpcCan {
     println!("Attempting to connect to {} server", channel);
 
     loop {
-        match WindowsCan::open_read_only(channel) {
+        match IpcCan::open_read_only(channel) {
             Ok(pipe) => {
                 println!("Connected to {} server", channel);
                 return pipe;

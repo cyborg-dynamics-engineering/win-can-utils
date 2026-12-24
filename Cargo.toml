@@ -4,7 +4,7 @@ version = "0.2.1"
 edition = "2024"
 authors = ["Timothy Mead", "Ryan Marple"]
 license = "MIT OR Apache-2.0"
-description = "Implementing the functionality of can-utils in Windows!"
+description = "CAN command-line utilities for Windows and macOS"
 documentation = "https://github.com/Cyborg-Dynamics-Engineering/win-can-utils"
 
 [dependencies]
@@ -14,22 +14,23 @@ serde = { version = "1.0", features = ["derive"] }
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.4.7"
 mpsc = "0.2.6"
-crosscan = { git = "https://github.com/Cyborg-Dynamics-Engineering/cross-can.git", rev = "850a96d" }
+crosscan = { path = "vendor/crosscan" }
 tokio = { version = "1.47.1", features = ["full", "net"] }
-named_pipe = "0.4.1"
 futures = "0.3.31"
 anyhow = "1.0.99"
 async-trait = "0.1.89"
 tokio-serial = "5.4.5"
 bincode = { version = "2.0.1", features = ["serde"] }
-peak-can-sys = "0.1.2"
-libloading = "0.8"
 memchr = "2.7.4"
 libusb1-sys = { version = "0.7", features = ["vendored"] }
 libc = "0.2"
 log = "0.4.28"
 env_logger = "0.11.8"
 serde_json = "1.0.145"
+
+[target.'cfg(windows)'.dependencies]
+peak-can-sys = "0.1.2"
+libloading = "0.8"
 
 [package.metadata.wix]
 eula = "LICENSE.rtf"
