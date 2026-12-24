@@ -1,12 +1,13 @@
 use clap::Parser;
-use crosscan::{CanInterface, can::CanFrame, win_can::WindowsCan};
+use crosscan::{CanInterface, can::CanFrame};
 use std::io;
 use std::process;
 use tokio::time::{Duration, sleep};
+use win_can_utils::ipc::IpcCan;
 
 #[derive(Parser)]
 struct Args {
-    /// CAN channel name, e.g. COM1 or COM4
+    /// CAN server name, e.g. can0
     channel: String,
 
     /// CAN frame to send, format: ID#DATA, e.g. 123#11223344 or 1ABCDEFC#11AA22
@@ -22,7 +23,7 @@ async fn main() -> io::Result<()> {
     let mut pipe = match connect_pipe_retry(&args.channel, max_attempts).await {
         Some(p) => p,
         None => {
-            eprintln!("Failed to parse CAN frame");
+            eprintln!("Failed to connect to CAN server {}", args.channel);
             process::exit(1);
         }
     };
@@ -39,12 +40,12 @@ async fn main() -> io::Result<()> {
     pipe.write_frame(frame).await
 }
 
-async fn connect_pipe_retry(channel: &str, max_attempts: i32) -> Option<WindowsCan> {
+async fn connect_pipe_retry(channel: &str, max_attempts: i32) -> Option<IpcCan> {
     println!("Attempting to connect to {} server", channel);
 
     let mut attempts = 0;
     loop {
-        match WindowsCan::open_write_only(channel) {
+        match IpcCan::open_write_only(channel) {
             Ok(pipe) => {
                 println!("Connected to {} server", channel);
                 return Some(pipe);

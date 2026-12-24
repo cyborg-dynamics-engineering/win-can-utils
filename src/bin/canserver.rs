@@ -3,15 +3,16 @@ use clap::Parser;
 use crosscan::can::CanFrame;
 use serialport::available_ports;
 use std::io::IsTerminal;
-use std::path::Path;
 use std::process::exit;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::Duration;
+#[cfg(windows)]
+use win_can_utils::PcanDriver;
 use win_can_utils::instance_lock::InstanceLock;
-use win_can_utils::{CanDriver, GsUsbDriver, PcanDriver, SlcanDriver, thread_manager_async};
+use win_can_utils::{CanDriver, GsUsbDriver, SlcanDriver, thread_manager_async};
 
 #[path = "canserver/adapters.rs"]
 mod adapters;
@@ -21,7 +22,7 @@ mod adapters;
 fn reserve_channel(requested: Option<&str>, base: &str) -> std::io::Result<(String, InstanceLock)> {
     if let Some(name) = requested.filter(|name| !name.eq_ignore_ascii_case("auto")) {
         let reservation = InstanceLock::acquire("pipe", name)?;
-        if Path::new(&format!(r"\\.\pipe\can_{name}_in")).exists() {
+        if ipc_channel_exists(name)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AddrInUse,
                 format!("CAN pipe {name} already exists"),
@@ -34,7 +35,7 @@ fn reserve_channel(requested: Option<&str>, base: &str) -> std::io::Result<(Stri
         let candidate = format!("{}{}", base, idx);
         match InstanceLock::acquire("pipe", &candidate) {
             Ok(reservation) => {
-                if !Path::new(&format!(r"\\.\pipe\can_{candidate}_in")).exists() {
+                if !ipc_channel_exists(&candidate)? {
                     return Ok((candidate, reservation));
                 }
             }
@@ -42,6 +43,18 @@ fn reserve_channel(requested: Option<&str>, base: &str) -> std::io::Result<(Stri
             Err(error) => return Err(error),
         }
         idx += 1;
+    }
+}
+
+fn ipc_channel_exists(name: &str) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        Ok(std::path::Path::new(&format!(r"\\.\pipe\can_{name}_in")).exists())
+    }
+    #[cfg(unix)]
+    {
+        win_can_utils::unix::socket_path(name, "in")?;
+        Ok(false)
     }
 }
 
@@ -66,6 +79,7 @@ struct Cli {
 }
 
 /// Initialize PCAN driver from CLI args.
+#[cfg(windows)]
 async fn init_pcan(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
     // Try to open the PCAN channel (e.g., "USBBUS1")
     let mut pcan_driver = if cli.channel.to_ascii_uppercase() == "AUTO" {
@@ -279,7 +293,13 @@ async fn init_gsusb(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
 async fn initialize_driver(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
     match cli.driver.to_lowercase().as_str() {
         "slcan" => init_slcan(cli).await,
+        #[cfg(windows)]
         "pcan" => init_pcan(cli).await,
+        #[cfg(not(windows))]
+        "pcan" => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "PCAN is only supported on Windows; use gsusb or slcan on macOS.",
+        )),
         "gsusb" | "gs_usb" => init_gsusb(cli).await,
         other => Err(std::io::Error::new(
             std::io::ErrorKind::Other,
@@ -298,31 +318,34 @@ async fn initialize_driver(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
 fn spawn_ipc_tasks(
     channel_name: String,
     driver: Arc<Mutex<Box<dyn CanDriver>>>,
-) -> std::io::Result<(mpsc::Sender<Vec<u8>>, mpsc::Receiver<CanFrame>)> {
+) -> std::io::Result<(
+    mpsc::Sender<Vec<u8>>,
+    mpsc::Receiver<CanFrame>,
+    tokio::task::JoinSet<std::io::Result<()>>,
+)> {
     let (tx_out_pipe, rx_out_pipe) = mpsc::channel::<Vec<u8>>(100);
     let (tx_in_pipe, rx_in_pipe) = mpsc::channel::<CanFrame>(100);
 
-    tokio::spawn(thread_manager_async::start_ipc_reader(
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(thread_manager_async::start_ipc_reader(
         channel_name.clone(),
         tx_in_pipe,
     ));
 
-    tokio::spawn(thread_manager_async::start_ipc_writer(
+    tasks.spawn(thread_manager_async::start_ipc_writer(
         channel_name.clone(),
         rx_out_pipe,
     ));
 
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let config = thread_manager_async::CanServerConfig {
             bitrate: driver.lock().await.get_bitrate().await,
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        if let Err(e) = thread_manager_async::start_ipc_config_handler(channel_name, config).await {
-            eprintln!("Encounted error when sending Config {:?}", e);
-        }
+        thread_manager_async::start_ipc_config_handler(channel_name, config).await
     });
 
-    Ok((tx_out_pipe, rx_in_pipe))
+    Ok((tx_out_pipe, rx_in_pipe, tasks))
 }
 
 /// Consume CAN frames received from the IPC pipe and forward them to the driver.
@@ -404,8 +427,9 @@ async fn main() -> std::io::Result<()> {
             &mut std::io::stdout().lock(),
         );
     }
-    let legacy_name = (cli.device.is_none() && !cli.channel.eq_ignore_ascii_case("auto"))
-        .then_some(cli.channel.as_str());
+    let legacy_name =
+        (cfg!(windows) && cli.device.is_none() && !cli.channel.eq_ignore_ascii_case("auto"))
+            .then_some(cli.channel.as_str());
     let (channel_name, _channel_reservation) =
         reserve_channel(cli.name.as_deref().or(legacy_name), "can")?;
 
@@ -418,7 +442,8 @@ async fn main() -> std::io::Result<()> {
         }
     };
 
-    let (tx_out_pipe, rx_in_pipe) = spawn_ipc_tasks(channel_name.clone(), driver.clone())?;
+    let (tx_out_pipe, rx_in_pipe, mut ipc_tasks) =
+        spawn_ipc_tasks(channel_name.clone(), driver.clone())?;
 
     println!("\nCreated CAN server: {}", channel_name);
 
@@ -432,6 +457,9 @@ async fn main() -> std::io::Result<()> {
     tokio::select! {
         _ = signal::ctrl_c() => {
             println!("Ctrl+C received, shutting down...");
+        }
+        res = ipc_tasks.join_next() => {
+            eprintln!("IPC task ended: {res:?}");
         }
         res = &mut task_in => {
             if let Err(e) = res { eprintln!("Incoming task panicked: {:?}", e); }
@@ -453,6 +481,9 @@ async fn main() -> std::io::Result<()> {
         let _ = task_out.await;
     })
     .await;
+
+    // Remove socket endpoints before releasing the channel reservation.
+    ipc_tasks.shutdown().await;
 
     // now it's safe to close the driver (no one holds the lock)
     if let Err(e) = driver.lock().await.close_channel().await {

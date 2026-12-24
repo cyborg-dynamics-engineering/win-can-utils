@@ -3,10 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::io::ErrorKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(windows)]
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::mpsc::{Receiver, Sender};
 
 /// Blocking helper: create a [`NamedPipeServer`] and wait for a client
+#[cfg(windows)]
 async fn create_server_and_wait(pipe_name: &str) -> std::io::Result<NamedPipeServer> {
     let server = ServerOptions::new().create(pipe_name)?;
     server.connect().await?;
@@ -15,10 +17,16 @@ async fn create_server_and_wait(pipe_name: &str) -> std::io::Result<NamedPipeSer
 
 /// Start the IPC reader
 pub async fn start_ipc_reader(channel_name: String, tx: Sender<CanFrame>) -> std::io::Result<()> {
+    #[cfg(windows)]
     let pipe_name = format!(r"\\.\pipe\can_{}_in", channel_name);
+    #[cfg(unix)]
+    let listener = crate::unix::Listener::bind(&channel_name, "in")?;
 
     loop {
+        #[cfg(windows)]
         let server = create_server_and_wait(&pipe_name).await?;
+        #[cfg(unix)]
+        let server = listener.accept().await?;
         println!("Client connected to IPC Reader");
 
         let mut reader = BufReader::new(server);
@@ -131,27 +139,47 @@ pub async fn start_ipc_writer(
     channel_name: String,
     mut rx: Receiver<Vec<u8>>,
 ) -> std::io::Result<()> {
+    #[cfg(windows)]
     let pipe_name = format!(r"\\.\pipe\can_{}_out", channel_name);
+    #[cfg(unix)]
+    let listener = crate::unix::Listener::bind(&channel_name, "out")?;
 
+    #[cfg(windows)]
     let mut server = create_server_and_wait(&pipe_name).await?;
+    #[cfg(unix)]
+    let mut server = listener.accept().await?;
     println!("Client connected to IPC Writer");
 
     loop {
         match rx.recv().await {
-            Some(msg) => {
+            Some(msg) => loop {
                 if let Err(e) = server.write_all(&msg).await {
-                    if e.kind() == ErrorKind::BrokenPipe {
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::BrokenPipe
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::NotConnected
+                    ) {
                         println!("Client disconnected from IPC Writer");
 
-                        server.shutdown().await?;
-                        server = create_server_and_wait(&pipe_name).await?;
+                        #[cfg(windows)]
+                        {
+                            let _ = server.shutdown().await;
+                            server = create_server_and_wait(&pipe_name).await?;
+                        }
+                        #[cfg(unix)]
+                        {
+                            server = listener.accept().await?;
+                        }
                         println!("Client connected to IPC Writer");
                     } else {
                         return Err(e);
                     }
+                } else {
+                    server.flush().await?;
+                    break;
                 }
-                server.flush().await?;
-            }
+            },
             None => {
                 println!("Writer channel closed, exiting IPC Writer.");
                 return Ok(());
@@ -170,9 +198,15 @@ pub async fn start_ipc_config_handler(
     channel_name: String,
     config: CanServerConfig,
 ) -> std::io::Result<()> {
+    #[cfg(windows)]
     let pipe_name = format!(r"\\.\pipe\can_{}_config_out", channel_name);
+    #[cfg(unix)]
+    let listener = crate::unix::Listener::bind(&channel_name, "config_out")?;
     loop {
+        #[cfg(windows)]
         let mut server = create_server_and_wait(&pipe_name).await?;
+        #[cfg(unix)]
+        let mut server = listener.accept().await?;
 
         let data = serde_json::to_vec(&config)?;
 

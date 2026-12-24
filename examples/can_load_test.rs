@@ -1,9 +1,10 @@
 //! Sequence-checked end-to-end load test through two running canserver pipes.
 use clap::Parser;
-use crosscan::{CanInterface, can::CanFrame, win_can::WindowsCan};
+use crosscan::{CanInterface, can::CanFrame};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use win_can_utils::ipc::IpcCan;
 
 #[derive(Parser)]
 struct Args {
@@ -42,8 +43,8 @@ struct Received {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(args.seconds > 0, "--seconds must be positive");
-    let mut writer = WindowsCan::open_write_only(&args.source)?;
-    let mut reader = WindowsCan::open_read_only(&args.destination)?;
+    let mut writer = IpcCan::open_write_only(&args.source)?;
+    let mut reader = IpcCan::open_read_only(&args.destination)?;
     let received = Arc::new(Mutex::new(Received::default()));
     let receiver_stats = received.clone();
     let receiver = tokio::spawn(async move {

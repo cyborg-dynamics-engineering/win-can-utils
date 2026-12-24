@@ -1,10 +1,10 @@
 # Windows CAN Utils
 
-Windows CAN Utils provides a Windows-compatible equivalent of [can-utils](https://github.com/linux-can/can-utils), offering command-line tools to interact with CAN devices via USB-to-CAN adapters.  
+Windows CAN Utils provides a Windows and macOS equivalent of [can-utils](https://github.com/linux-can/can-utils), offering command-line tools to interact with CAN devices via USB-to-CAN adapters.
 
 Currently supported adapters include:
 - **CANable adapters** (best tested with the [DSD Tech SH-C30A](https://www.deshide.com/product-details_SH-C30A.html))  
-- **PCAN adapters**
+- **PCAN adapters** (Windows only)
 
 > **⚠️ Note:** If this project interests you, check out our related project [CyderVis](https://github.com/cyborg-dynamics-engineering/cyder-vis) for CAN data visualization.
 
@@ -32,6 +32,56 @@ Currently supported adapters include:
 
 > **Tip:** Run the installer with **administrator privileges** to avoid driver or permission issues.
 
+### macOS
+
+Install the Xcode Command Line Tools (`xcode-select --install`) and a Rust
+toolchain with Cargo (Rust 1.85 or later, for edition 2024), then build locally:
+
+```sh
+cargo build --release
+./target/release/canserver gsusb --list-adapters
+```
+
+The gs_usb driver builds with bundled libusb on Apple Silicon and Intel Macs;
+no Homebrew libusb, WinUSB driver, Zadig, or PCAN DLL is needed. SH-C30A and
+SH-C31A adapters must expose compatible gs_usb/candleLight firmware to use
+`gsusb`. If the adapter instead appears as `/dev/cu.usbmodem...`, use `slcan`
+with its serial device path. A device in DFU/bootloader mode cannot carry CAN
+traffic; set its boot switch to Off and reconnect it.
+
+List both adapters, then use the IDs or unique serials from that output:
+
+```sh
+# Terminal 1 (replace FIRST_ID with an actual listed ID)
+./target/release/canserver gsusb --device FIRST_ID --name can0 --bitrate 500000
+# Terminal 2
+./target/release/canserver gsusb --device SECOND_ID --name can1 --bitrate 500000
+# Terminal 3
+./target/release/candump can1
+# Terminal 4, on an isolated, connected and terminated CAN test bus
+./target/release/cansend can0 123#11223344
+```
+
+Use the bitrate of your CAN bus on both servers. For serial firmware:
+
+```sh
+./target/release/canserver slcan --channel /dev/cu.usbmodemXXXX --name can0 --bitrate 500000
+```
+
+On macOS the tools use Unix sockets in `/tmp/win-can-utils-<uid>/`; clients
+and servers must run as the same user. IPC names are case insensitive and
+allow 1–40 ASCII letters, digits, underscores and hyphens. Channel and adapter
+reservations prevent competing servers; after a crash, stale sockets are
+replaced when the channel is reopened. Windows continues to use named pipes.
+External clients using the upstream `cross-can` crate need Unix socket
+support to connect on macOS; this repository includes a local client used
+by all three tools and the load-test example. PCAN is currently Windows only.
+
+If `--list-adapters` is empty, check System Information → USB. Reconnect the
+adapters directly or try a different hub/cable if macOS cannot see them.
+For development, `cargo test --all-targets` includes hardware-free Unix IPC
+tests. Physical bus tests remain opt-in; see [gs_usb validation](docs/gs-usb-validation.md).
+
 ## PCAN-Basic Dependency
 
 PEAK-System CAN adapters require the [PCAN-Basic API](https://www.peak-system.com/PCAN-Basic.239.0.html?&L=1) runtime library.  
@@ -52,7 +102,7 @@ Other adapters do not require this dependency.
 ## Usage
 
 ### CAN Server
-Opens a CAN connection to a USB-to-CAN adapter and exposes it via a Windows [pipe](https://learn.microsoft.com/en-us/windows/win32/ipc/pipes).  
+Opens a CAN connection to a USB-to-CAN adapter and exposes it via a Windows [pipe](https://learn.microsoft.com/en-us/windows/win32/ipc/pipes) or a macOS Unix socket.
 The interface can be auto-detected or specified manually. **Bitrate usually must be specified** unless supported auto-detect exists.
 
 ```

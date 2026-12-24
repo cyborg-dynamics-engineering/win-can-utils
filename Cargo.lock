@@ -273,7 +273,6 @@ checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 [[package]]
 name = "crosscan"
 version = "0.1.1"
-source = "git+https://github.com/Cyborg-Dynamics-Engineering/cross-can.git?rev=850a96d#850a96d64358d5684c2421adbb722d9735f3cd0e"
 dependencies = [
  "async-trait",
  "bincode",
@@ -718,15 +717,6 @@ dependencies = [
  "queue-ext",
  "rand",
  "std-ext",
-]
-
-[[package]]
-name = "named_pipe"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad9c443cce91fc3e12f017290db75dde490d685cdaaf508d7159d7cf41f0eb2b"
-dependencies = [
- "winapi",
 ]
 
 [[package]]
@@ -1361,7 +1351,6 @@ dependencies = [
  "log",
  "memchr",
  "mpsc",
- "named_pipe",
  "peak-can-sys",
  "ringbuf",
  "serde",
