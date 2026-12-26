@@ -1,6 +1,6 @@
 [package]
 name = "cyder-can-utils"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 authors = ["Timothy Mead", "Ryan Marple"]
 license = "MIT OR Apache-2.0"
