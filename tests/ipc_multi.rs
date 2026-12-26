@@ -200,6 +200,10 @@ async fn stalled_reader_is_disconnected_without_interrupting_fast_reader() -> io
         // silently resume after a gap.
         match tokio::io::copy(&mut stalled, &mut tokio::io::sink()).await {
             Ok(_) => {}
+            // Windows can report ERROR_PIPE_NOT_CONNECTED without mapping
+            // it to ErrorKind::NotConnected when draining a closed pipe.
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(233) => {}
             Err(e)
                 if matches!(
                     e.kind(),
