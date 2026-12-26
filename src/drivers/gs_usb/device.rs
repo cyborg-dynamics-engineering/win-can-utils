@@ -292,72 +292,94 @@ pub(crate) fn list_adapters(context: &Arc<LibusbContext>) -> io::Result<Vec<GsUs
         .collect())
 }
 
-/// Match selectors that do not require opening a USB handle first. `None` means
-/// that the selector could be a product string or serial number.
-fn static_match(candidate: &Candidate, index: usize, identifier: &str) -> Option<bool> {
-    if identifier.eq_ignore_ascii_case("auto") {
-        return Some(true);
-    }
-    if let Ok(selected_index) = identifier.parse::<usize>() {
-        return Some(index == selected_index);
-    }
-    if identifier.eq_ignore_ascii_case(&candidate.id)
-        || identifier.eq_ignore_ascii_case(&candidate.address)
-    {
-        return Some(true);
-    }
-    // A USB location selector must never open unrelated adapters to identify them.
-    if identifier.contains(':') {
-        return Some(false);
-    }
-    None
-}
-
-fn identity_matches<T>(candidate: &Candidate, opened: &Opened<T>, identifier: &str) -> bool {
-    let (name, interface) = match identifier.rsplit_once('/') {
-        Some((name, iface)) => (name, iface.parse::<u8>().ok()),
-        None => (identifier, None),
-    };
-    if let Some(interface) = interface {
-        if candidate.info.map(|i| i.interface) != Some(interface) {
-            return false;
-        }
-    }
-    [opened.product.as_deref(), opened.serial.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|s| s.eq_ignore_ascii_case(name))
+/// Explicit indices use the same one-based numbering as --list-adapters.
+/// A bare number is always an identity, never an enumeration position.
+#[derive(Debug, Clone, Copy)]
+pub enum AdapterSelector<'a> {
+    Device(&'a str),
+    Serial(&'a str),
+    Index(std::num::NonZeroUsize),
 }
 
 fn choose_candidate<T>(
     candidates: &[Candidate],
-    identifier: &str,
+    selector: AdapterSelector<'_>,
     mut open: impl FnMut(&Candidate) -> io::Result<Opened<T>>,
 ) -> io::Result<(usize, Opened<T>)> {
-    let identifier = identifier.trim();
-    let automatic = identifier.eq_ignore_ascii_case("auto");
+    let (identifier, serial_only) = match selector {
+        AdapterSelector::Index(n) => {
+            let index = n.get() - 1;
+            let candidate = candidates.get(index).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("No adapter at index {n}"),
+                )
+            })?;
+            return Ok((index, open(candidate)?));
+        }
+        AdapterSelector::Serial(s) => (s.trim(), true),
+        AdapterSelector::Device(s) => (s.trim(), false),
+    };
+    let automatic = !serial_only && identifier.eq_ignore_ascii_case("auto");
+    let (name, interface) = match identifier.rsplit_once('/') {
+        Some((name, iface)) => (
+            name,
+            Some(iface.parse::<u8>().map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid USB interface number")
+            })?),
+        ),
+        None => (identifier, None),
+    };
+    if name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Empty adapter identifier",
+        ));
+    }
+    let location = !serial_only && name.contains(':');
     let mut failures = Vec::new();
+    let mut selected: Option<(usize, Opened<T>)> = None;
     for (index, candidate) in candidates.iter().enumerate() {
-        let location_match = static_match(candidate, index, identifier);
-        if location_match == Some(false) {
+        if location && !name.eq_ignore_ascii_case(&candidate.address) {
             continue;
         }
-        match open(candidate) {
-            Ok(opened)
-                if location_match == Some(true)
-                    || identity_matches(candidate, &opened, identifier) =>
-            {
-                return Ok((index, opened));
+        if let Some(iface) = interface {
+            if candidate.info.map(|i| i.interface) != Some(iface) {
+                continue;
             }
-            Ok(_) => {}
+        }
+        match open(candidate) {
+            Ok(opened) => {
+                let matches = |s: &str| s.eq_ignore_ascii_case(name);
+                if !automatic
+                    && !location
+                    && !opened.serial.as_deref().is_some_and(matches)
+                    && (serial_only || !opened.product.as_deref().is_some_and(matches))
+                {
+                    continue;
+                }
+                if let Some((previous, _)) = &selected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "Ambiguous adapter '{identifier}' matches {} and {}. Specify --device BUS:ADDRESS/INTERFACE.",
+                            candidates[*previous].id, candidate.id
+                        ),
+                    ));
+                }
+                selected = Some((index, opened));
+            }
             Err(error) => {
                 let reason = format!("{}: {}", candidate.id, unavailable_reason(&error));
-                if location_match == Some(true) && !automatic {
+                if location {
                     return Err(io::Error::new(error.kind(), reason));
                 }
                 failures.push(reason);
             }
         }
+    }
+    if let Some(selected) = selected {
+        return Ok(selected);
     }
     let details = if failures.is_empty() {
         String::new()
@@ -374,11 +396,11 @@ fn choose_candidate<T>(
 
 pub(crate) fn select_device(
     context: &Arc<LibusbContext>,
-    identifier: &str,
+    selector: AdapterSelector<'_>,
 ) -> io::Result<(LibusbDeviceHandle, InterfaceInfo, String)> {
     let devices = DeviceList::new(context)?;
     let candidates = devices.candidates();
-    let (index, opened) = choose_candidate(&candidates, identifier, |candidate| {
+    let (index, opened) = choose_candidate(&candidates, selector, |candidate| {
         open_candidate(context, candidate)
     })?;
     let label = opened
@@ -430,7 +452,10 @@ mod tests {
     #[test]
     fn selecting_second_adapter_never_opens_busy_first_adapter() {
         let candidates = [candidate("001:001/0"), candidate("001:002/0")];
-        for selector in ["001:002/0", "1"] {
+        for selector in [
+            AdapterSelector::Device("001:002/0"),
+            AdapterSelector::Index(2.try_into().unwrap()),
+        ] {
             let (index, result) = choose_candidate(&candidates, selector, |c| {
                 assert_eq!(c.id, "001:002/0", "opened an unrelated adapter");
                 Ok(opened(2))
@@ -444,7 +469,10 @@ mod tests {
     #[test]
     fn automatic_and_serial_selection_skip_unavailable_adapters() {
         let candidates = [candidate("001:001/0"), candidate("001:002/0")];
-        for selector in ["auto", "serial-2"] {
+        for selector in [
+            AdapterSelector::Device("auto"),
+            AdapterSelector::Serial("serial-2"),
+        ] {
             let (index, _) = choose_candidate(&candidates, selector, |c| {
                 if c.id == "001:001/0" {
                     Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
@@ -460,13 +488,45 @@ mod tests {
     #[test]
     fn explicitly_selected_busy_adapter_is_not_replaced() {
         let candidates = [candidate("001:001/0"), candidate("001:002/0")];
-        let error = choose_candidate(&candidates, "001:001/0", |c| -> io::Result<Opened<usize>> {
-            assert_eq!(c.id, "001:001/0");
-            Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
-        })
+        let error = choose_candidate(
+            &candidates,
+            AdapterSelector::Device("001:001/0"),
+            |c| -> io::Result<Opened<usize>> {
+                assert_eq!(c.id, "001:001/0");
+                Err(io::Error::new(io::ErrorKind::AddrInUse, "busy"))
+            },
+        )
         .err()
         .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
         assert!(error.to_string().contains("001:001/0"));
+    }
+
+    #[test]
+    fn numbers_are_serials_and_product_names_must_be_unique() {
+        let candidates = [candidate("001:001/0"), candidate("001:002/0")];
+        for selector in [AdapterSelector::Serial("1"), AdapterSelector::Device("1")] {
+            let (index, _) = choose_candidate(&candidates, selector, |c| {
+                let mut device = opened(1);
+                device.serial = Some(if c.id == "001:001/0" { "1" } else { "2" }.into());
+                Ok(device)
+            })
+            .unwrap();
+            assert_eq!(index, 0);
+        }
+        for selector in ["CANable", "auto", "CANable/bad"] {
+            let err = choose_candidate(&candidates, AdapterSelector::Device(selector), |_| {
+                Ok(opened(1))
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(
+            choose_candidate(&candidates, AdapterSelector::Serial("CANable"), |_| Ok(
+                opened(1)
+            ))
+            .is_err()
+        );
     }
 }

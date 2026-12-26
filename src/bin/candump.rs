@@ -1,7 +1,7 @@
 use clap::{ArgAction, Parser};
 use crosscan::{CanInterface, can::CanFrame};
-use futures::future::join_all;
-use tokio::task;
+
+use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep};
 use win_can_utils::ipc::IpcCan;
 
@@ -264,7 +264,9 @@ impl CandumpInterface {
             return Err(format!("unrecognized filter token: '{}'", token));
         }
 
-        let pipe = connect_pipe_retry(ifname.as_str()).await;
+        let pipe = connect_pipe_retry(ifname.as_str())
+            .await
+            .map_err(|e| format!("{ifname}: {e}"))?;
 
         Ok(CandumpInterface {
             ifname,
@@ -339,19 +341,25 @@ async fn main() -> std::io::Result<()> {
         }
     }
 
-    let _ = run_interfaces(interfaces, ts_mode, args.hardware_ts).await;
-
-    Ok(())
+    run_interfaces(interfaces, ts_mode, args.hardware_ts).await
 }
 
-async fn connect_pipe_retry(channel: &str) -> IpcCan {
+async fn connect_pipe_retry(channel: &str) -> std::io::Result<IpcCan> {
     println!("Attempting to connect to {} server", channel);
 
     loop {
-        match IpcCan::open_read_only(channel) {
+        match IpcCan::connect_reader(channel).await {
             Ok(pipe) => {
                 println!("Connected to {} server", channel);
-                return pipe;
+                return Ok(pipe);
+            }
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(e);
             }
             Err(_) => {
                 println!("Unable to connect. Is a server running for {}?", channel);
@@ -366,18 +374,18 @@ async fn run_interfaces(
     interfaces: Vec<CandumpInterface>,
     ts_mode: TimestampMode,
     hardware_ts: bool,
-) -> anyhow::Result<()> {
-    let mut handles = Vec::new();
+) -> std::io::Result<()> {
+    let mut handles = JoinSet::new();
 
     for mut interface in interfaces.into_iter() {
         // Clone or move anything needed into the task
         let mut ts_ctx = TimestampCtx::new(ts_mode, hardware_ts);
 
-        let handle = task::spawn(async move {
+        handles.spawn(async move {
             loop {
                 match interface.pipe.read_frame().await {
                     Ok(frame) => {
-                        if interface.filters.len() > 0 && !interface.filter_check(frame.id()) {
+                        if !interface.filters.is_empty() && !interface.filter_check(frame.id()) {
                             continue;
                         }
 
@@ -408,18 +416,17 @@ async fn run_interfaces(
                         );
                     }
                     Err(e) => {
-                        eprintln!("Error reading from {}: {:?}", interface.ifname, e);
-                        break;
+                        return Err::<(), _>(std::io::Error::new(
+                            e.kind(),
+                            format!("Error reading from {}: {e}", interface.ifname),
+                        ));
                     }
                 }
             }
         });
-
-        handles.push(handle);
     }
-
-    // Wait for all tasks to finish (they won’t unless error occurs)
-    join_all(handles).await;
-
+    while let Some(result) = handles.join_next().await {
+        result.map_err(std::io::Error::other)??;
+    }
     Ok(())
 }

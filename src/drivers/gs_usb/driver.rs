@@ -15,8 +15,8 @@ use tokio::time::Instant;
 use super::bit_timing::{GsBtConst, calc_bit_timing, encode_mode, parse_bt_const};
 use super::constants::*;
 use super::context::{LibusbContext, LibusbDeviceHandle, PendingBulkWrite, map_libusb_error};
-use super::device::{GsUsbAdapter, list_adapters, select_device};
-use super::frames::parse_host_frame_at;
+use super::device::{AdapterSelector, GsUsbAdapter, list_adapters, select_device};
+use super::frames::{Record, parse_host_frame_at};
 
 use log::{debug, info, warn};
 
@@ -434,6 +434,11 @@ impl UsbEventLoop {
                 reservation,
                 resp,
             } => {
+                // Timed out or cancelled before submission. Dropping the reservation
+                // returns its credit without sending the abandoned command.
+                if resp.is_closed() {
+                    return Ok(true);
+                }
                 let expected_len = data.len();
                 match self.handle.submit_bulk_write(endpoint, data, USB_TIMEOUT) {
                     Ok(completion) => {
@@ -471,22 +476,26 @@ impl UsbEventLoop {
                 self.out_wmax,
                 self.pad_pkts_enabled,
             ) {
-                None => break,
-                Some((maybe_frame, consumed)) => {
-                    if consumed > 1 {
-                        if slice[10] & GS_CAN_FLAG_OVERFLOW != 0 {
-                            warn!("Adapter reports CAN receive overflow");
-                        }
-                        let echo_id = u32::from_le_bytes(slice[..4].try_into().unwrap());
-                        if echo_id != GS_CAN_ECHO_ID_UNUSED {
-                            self.tx_slots.complete_part(echo_id, false);
-                        }
+                None => {
+                    // Even the largest partial record fits within one padded FD record.
+                    if self.rx_buffer.len()
+                        >= GS_MAX_FRAME_LEN.next_multiple_of(self.out_wmax.max(1))
+                    {
+                        self.rx_buffer.clear();
+                        warn!("Resetting stalled gs_usb receive buffer");
                     }
-                    // Consume before awaiting capacity: a RESET command handled
-                    // during backpressure can safely clear the remaining buffer.
+                    break;
+                }
+                Some((record, consumed)) => {
+                    if slice[10] & GS_CAN_FLAG_OVERFLOW != 0 {
+                        warn!("Adapter reports CAN receive overflow");
+                    }
+                    // Consume before awaiting capacity: RESET may clear the buffer.
                     self.rx_buffer.drain(..consumed);
-                    if let Some(frame) = maybe_frame {
-                        self.forward_frame(frame).await?;
+                    match record {
+                        Record::Frame(frame) => self.forward_frame(frame).await?,
+                        Record::Echo(id) => self.tx_slots.complete_part(id, false),
+                        Record::Discard => {}
                     }
                 }
             }
@@ -606,8 +615,12 @@ impl GsUsbDriver {
 
     /// Open a gs_usb adapter matching `identifier` and spin up the USB event loop.
     pub async fn open(identifier: &str) -> io::Result<Self> {
+        Self::open_selected(AdapterSelector::Device(identifier)).await
+    }
+
+    pub async fn open_selected(selector: AdapterSelector<'_>) -> io::Result<Self> {
         let context = LibusbContext::new()?;
-        let (handle, info, label) = select_device(&context, identifier)?;
+        let (handle, info, label) = select_device(&context, selector)?;
 
         info!("OUT endpoint wMaxPacketSize = {}", info.out_wmax);
 
@@ -1017,19 +1030,12 @@ impl GsUsbDriver {
         buf[0..4].copy_from_slice(&(echo_id as u32).to_le_bytes());
 
         // can_id (+ flags)
-        let mut can_id = if frame.is_extended() {
-            frame.id() & CAN_EFF_MASK
-        } else {
-            frame.id() & CAN_SFF_MASK
-        };
+        let mut can_id = frame.id();
         if frame.is_extended() {
             can_id |= CAN_EFF_FLAG;
         }
         if frame.is_rtr() {
             can_id |= CAN_RTR_FLAG;
-        }
-        if frame.is_error() {
-            can_id |= CAN_ERR_FLAG;
         }
         buf[4..8].copy_from_slice(&(can_id as u32).to_le_bytes());
 
@@ -1047,7 +1053,13 @@ impl GsUsbDriver {
         buf
     }
 
-    async fn send_frame(&mut self, frame: &CanFrame) -> io::Result<()> {
+    async fn send_frame(&self, frame: &CanFrame) -> io::Result<()> {
+        if frame.is_error() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot transmit CAN error events",
+            ));
+        }
         let reservation = self.tx_slots.acquire().await?;
         let mut buf = self.encode_frame_minimal(frame, reservation.echo_id);
         buf.resize(classic_tx_record_len(&self.device_label, self.features), 0);
@@ -1062,7 +1074,7 @@ impl GsUsbDriver {
         self.cmd_bulk_write(self.out_ep, buf, reservation).await
     }
 
-    async fn read_frames(&mut self) -> io::Result<Vec<CanFrame>> {
+    async fn read_frames(&self) -> io::Result<Vec<CanFrame>> {
         let mut frames = Vec::new();
         let mut rx = self
             .frame_rx
@@ -1212,11 +1224,11 @@ impl CanDriver for GsUsbDriver {
         }
         self.open_channel_inner().await // false = not listen-only
     }
-    async fn send_frame(&mut self, frame: &CanFrame) -> io::Result<()> {
+    async fn send_frame(&self, frame: &CanFrame) -> io::Result<()> {
         self.send_frame(frame).await
     }
 
-    async fn read_frames(&mut self) -> io::Result<Vec<CanFrame>> {
+    async fn read_frames(&self) -> io::Result<Vec<CanFrame>> {
         self.read_frames().await
     }
 

@@ -181,10 +181,16 @@ impl CanDriver for PcanDriver {
         Ok(())
     }
 
-    async fn send_frame(&mut self, frame: &CanFrame) -> std::io::Result<()> {
+    async fn send_frame(&self, frame: &CanFrame) -> std::io::Result<()> {
         let _g = self.io_lock.lock().await;
         let api = pcan_api()?;
 
+        if frame.is_error() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "PCAN cannot transmit this frame type",
+            ));
+        }
         // Build CANTPMsg (8-byte classic CAN).
         let mut msg = tagCANTPMsg {
             ID: frame.id(),
@@ -196,9 +202,11 @@ impl CanDriver for PcanDriver {
             LEN: frame.dlc() as u8,
             DATA: [0u8; 8],
         };
-        let data = frame.data();
-        let copy_len = data.len().min(8);
-        msg.DATA[..copy_len].copy_from_slice(&data[..copy_len]);
+        if frame.is_rtr() {
+            msg.MSGTYPE |= PEAK_MESSAGE_RTR as u8;
+        } else {
+            msg.DATA[..frame.dlc()].copy_from_slice(frame.data());
+        }
 
         let mut msg_alias: CANTPMsg = msg; // function takes alias pointer
         let status = unsafe { (api.can_write)(self.channel, &mut msg_alias as *mut CANTPMsg) };
@@ -211,12 +219,12 @@ impl CanDriver for PcanDriver {
         Ok(())
     }
 
-    async fn read_frames(&mut self) -> std::io::Result<Vec<CanFrame>> {
+    async fn read_frames(&self) -> std::io::Result<Vec<CanFrame>> {
         let _g = self.io_lock.lock().await;
         let api = pcan_api()?;
         let mut frames = Vec::new();
 
-        loop {
+        for _ in 0..1024 {
             // Prepare output buffers for CAN_Read
             let mut msg: CANTPMsg = tagCANTPMsg {
                 ID: 0,
@@ -247,19 +255,30 @@ impl CanDriver for PcanDriver {
                 ));
             }
 
-            // Extended frame?
-            let extended = (msg.MSGTYPE & PEAK_MESSAGE_EXTENDED as u8) != 0;
-
-            let dlc = (msg.LEN as usize).min(8);
-            let data = &msg.DATA[..dlc];
-
-            let mut frame = if extended {
-                CanFrame::new_eff(msg.ID, data)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            let flags = u32::from(msg.MSGTYPE);
+            let extended = flags & PEAK_MESSAGE_EXTENDED != 0;
+            let remote = flags & PEAK_MESSAGE_RTR != 0;
+            let dlc = usize::from(msg.LEN);
+            if dlc > 8
+                || flags
+                    & (PEAK_MESSAGE_FD
+                        | PEAK_MESSAGE_BRS
+                        | PEAK_MESSAGE_ESI
+                        | PEAK_MESSAGE_ERRFRAME
+                        | PEAK_MESSAGE_STATUS)
+                    != 0
+            {
+                log::warn!("Ignoring non-classic PCAN record, flags={flags:#x}, DLC={dlc}");
+                continue;
+            }
+            let mut frame = if remote {
+                CanFrame::new_remote(msg.ID, dlc, extended)
+            } else if extended {
+                CanFrame::new_eff(msg.ID, &msg.DATA[..dlc])
             } else {
-                CanFrame::new(msg.ID, data)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
-            };
+                CanFrame::new(msg.ID, &msg.DATA[..dlc])
+            }
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
             // Timestamp: ((millis_overflow << 32) | millis) * 1000 + micros
             let ts_us = (((ts.millis_overflow as u64) << 32) | (ts.millis as u64)) * 1000

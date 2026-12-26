@@ -1,7 +1,6 @@
 use clap::Parser;
 use crosscan::{CanInterface, can::CanFrame};
 use std::io;
-use std::process;
 use tokio::time::{Duration, sleep};
 use win_can_utils::ipc::IpcCan;
 
@@ -18,50 +17,27 @@ struct Args {
 async fn main() -> io::Result<()> {
     let args = Args::parse();
 
-    // Attempt to open the named pipe (with retries)
-    let max_attempts = 5;
-    let mut pipe = match connect_pipe_retry(&args.channel, max_attempts).await {
-        Some(p) => p,
-        None => {
-            eprintln!("Failed to connect to CAN server {}", args.channel);
-            process::exit(1);
-        }
-    };
-
-    // Attempt to parse the CAN frame from the arg provided
-    let frame = match parse_cansend_frame(&args.frame) {
-        Some(f) => f,
-        None => {
-            eprintln!("Failed to parse CAN frame");
-            process::exit(1);
-        }
-    };
-
+    let frame = parse_cansend_frame(&args.frame)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid CAN frame"))?;
+    let mut pipe = connect_pipe_retry(&args.channel).await?;
     pipe.write_frame(frame).await
 }
 
-async fn connect_pipe_retry(channel: &str, max_attempts: i32) -> Option<IpcCan> {
-    println!("Attempting to connect to {} server", channel);
-
-    let mut attempts = 0;
-    loop {
-        match IpcCan::open_write_only(channel) {
-            Ok(pipe) => {
-                println!("Connected to {} server", channel);
-                return Some(pipe);
+async fn connect_pipe_retry(channel: &str) -> io::Result<IpcCan> {
+    for _ in 0..4 {
+        match IpcCan::connect_writer(channel).await {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                sleep(Duration::from_millis(500)).await
             }
-            Err(e) => {
-                attempts += 1;
-                if attempts >= max_attempts {
-                    eprintln!("Failed to open pipe: {:?}", e);
-                    return None;
-                } else {
-                    eprintln!("Pipe not ready (attempt {}), retrying...", attempts);
-                    sleep(Duration::from_millis(500)).await;
-                }
-            }
-        };
+            result => return result,
+        }
     }
+    IpcCan::connect_writer(channel).await
 }
 
 fn parse_cansend_frame(input: &str) -> Option<CanFrame> {
@@ -71,35 +47,45 @@ fn parse_cansend_frame(input: &str) -> Option<CanFrame> {
         return None;
     }
 
-    let id = u32::from_str_radix(parts[0], 16).ok()?;
-    let extended = id > 0x7FF;
-
-    let data_str = parts[1];
-    if data_str.len() % 2 != 0 {
-        eprintln!("Data length must be even hex digits");
+    if parts[0].len() > 8 || !parts[0].bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
+    let id = u32::from_str_radix(parts[0], 16).ok()?;
+    let extended = parts[0].len() == 8 || id > 0x7FF;
 
-    let data: Option<Vec<u8>> = (0..data_str.len())
+    let data_str = parts[1];
+    if data_str.len() > 16
+        || !data_str.len().is_multiple_of(2)
+        || !data_str.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let data = (0..data_str.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&data_str[i..i + 2], 16).ok())
-        .collect();
-
+        .collect::<Option<Vec<_>>>()?;
     if extended {
-        match CanFrame::new_eff(id, data?.as_slice()) {
-            Ok(frame) => Some(frame),
-            Err(e) => {
-                eprintln!("Could create CAN frame: {}", e);
-                None
-            }
-        }
+        CanFrame::new_eff(id, &data).ok()
     } else {
-        match CanFrame::new(id, data?.as_slice()) {
-            Ok(frame) => Some(frame),
-            Err(e) => {
-                eprintln!("Could create CAN frame: {}", e);
-                None
-            }
+        CanFrame::new(id, &data).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn id_width_and_malformed_input() {
+        assert!(!parse_cansend_frame("123#AA").unwrap().is_extended());
+        assert!(parse_cansend_frame("00000123#AA").unwrap().is_extended());
+        for input in [
+            "123#0é0",
+            "123#0",
+            "123#+1",
+            "20000000#",
+            "123#000000000000000000",
+        ] {
+            assert!(parse_cansend_frame(input).is_none());
         }
     }
 }

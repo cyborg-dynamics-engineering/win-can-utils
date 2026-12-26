@@ -6,8 +6,9 @@ called it again without waiting, repeatedly acquiring the driver mutex. Adding a
 sleep there would delay every empty read; waiting on the frame channel while
 holding the driver mutex would prevent transmission on an idle bus.
 
-The driver now exposes an optional receive notification. The server drains the
-queue, releases the driver mutex, and waits only when the batch was empty.
+The driver now exposes an optional receive notification. Independent receive
+and transmit tasks share the driver without a server-wide mutex. The receive
+task drains the queue and waits only when the batch was empty.
 Notifications retain a permit across the gap between reading and waiting. The
 USB worker notifies after enqueueing frames and after its sender closes.
 
@@ -22,11 +23,11 @@ for asynchronous transfers on Windows.
 
 The server also used to ignore `try_send` errors on its 100-message IPC queue.
 A scheduling delay could therefore discard frames after successful USB reception.
-It now waits for capacity outside the driver lock. While its decoded-frame queue
-is full, the USB worker continues servicing transmit and control commands.
-Buffers remain bounded; sustained consumption below the incoming rate will
-eventually overflow the physical adapter. Reception is a live stream, not an
-unlimited recording service for disconnected readers.
+The receive task now waits for capacity independently of transmission. The IPC dispatcher drains
+this queue even when there are no readers. It shares each encoded frame across
+independent 4,096-frame reader queues and disconnects a reader on overflow.
+While its decoded-frame queue is full, the USB worker continues servicing
+transmit and control commands.
 
 ## Automated checks
 
@@ -35,8 +36,10 @@ Run `cargo test --offline` and `cargo fmt -- --check`.
 The server tests cover idle reads without repeated polling, transmit while idle,
 a notification issued between an empty read and waiting, and exact delivery of
 4,096 frames through a one-message output queue, including timestamps and order.
-These tests simulate incoming CAN frames; they do not establish hardware loss or
-CPU measurements. Callback tests also check received byte counts, cancellation
+Regression tests also cover unsupported USB records followed by 1,000 valid
+frames, client overload, ambiguous adapter selectors and loss of an established
+stream. These tests simulate incoming CAN frames. Measuring CPU usage or bus
+loss still requires the hardware setup below. Callback tests also check received byte counts, cancellation
 and disconnection wakeups, and stopping an idle libusb event thread.
 
 ## SH-C31A idle results, 27 October 2026
@@ -406,8 +409,9 @@ rates; use a lower bitrate to test saturation in both directions.
    timestamp order across the 32-bit microsecond wrap (about 72 minutes).
 5. Send frames while the bus is otherwise idle and during the receive load.
    Verify on the separate adapter that transmission remains responsive. Also
-   pause the pipe reader long enough to fill host queues and verify TX/control
-   still work; losses after exhausting finite buffers are expected in this case.
+   pause one of two readers until its queue overflows. Verify the server logs
+   its disconnection, the second reader remains in order, and TX/control
+   still work. Reconnect the paused reader and verify it receives live frames.
 6. Unplug the USB adapter while idle and while receiving. Confirm the server
    reports the error and exits without a retry spin. Repeat Ctrl+C and reopen to
    check that cancellation releases the USB handle cleanly.
