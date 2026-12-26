@@ -17,11 +17,20 @@ pub trait CanInterface: Sized {
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
 }
 
+#[cfg(target_os = "macos")]
+pub mod mac_can;
+#[cfg(target_os = "macos")]
+pub use mac_can::CyderCanMac;
+
 #[cfg(target_os = "linux")]
 pub mod lin_can;
+#[cfg(target_os = "linux")]
+pub use lin_can::CyderCanLinux;
 
 #[cfg(target_os = "windows")]
 pub mod win_can;
+#[cfg(target_os = "windows")]
+pub use win_can::CyderCanWindows;
 
 pub mod local;
 impl local::LocalCan {

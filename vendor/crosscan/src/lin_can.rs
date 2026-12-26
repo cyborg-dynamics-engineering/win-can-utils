@@ -6,13 +6,17 @@
 use crate::{CanInterface, can::CanFrame};
 use socketcan::tokio::CanSocket;
 
-pub struct LinuxCan {
+#[deprecated(note = "use crosscan::CyderCanLinux instead")]
+pub type LinuxCan = CyderCanLinux;
+
+/// A CAN interface backed by Linux SocketCAN.
+pub struct CyderCanLinux {
     socket: CanSocket,
 }
 
-impl CanInterface for LinuxCan {
+impl CanInterface for CyderCanLinux {
     fn open(interface: &str) -> std::io::Result<Self> {
-        Ok(LinuxCan {
+        Ok(Self {
             socket: CanSocket::open(interface)?,
         })
     }

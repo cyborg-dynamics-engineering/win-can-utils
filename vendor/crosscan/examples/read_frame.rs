@@ -5,10 +5,12 @@ async fn main() -> std::io::Result<()> {
     let interface = std::env::args().nth(1).expect("Usage: program <interface>");
 
     // Open the desired CanInterface depending on OS
+    #[cfg(target_os = "macos")]
+    let mut can_interface = crosscan::CyderCanMac::connect_reader(&interface).await?;
     #[cfg(target_os = "linux")]
-    let mut can_interface = crosscan::lin_can::LinuxCan::open(&interface)?;
+    let mut can_interface = crosscan::CyderCanLinux::open(&interface)?;
     #[cfg(target_os = "windows")]
-    let mut can_interface = crosscan::win_can::WindowsCan::open(&interface)?;
+    let mut can_interface = crosscan::CyderCanWindows::connect_reader(&interface).await?;
 
     println!("Listening on CAN interface: {}", interface);
     loop_read_frame(&mut can_interface).await?;
