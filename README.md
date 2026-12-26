@@ -91,9 +91,12 @@ and servers must run as the same user. IPC names are case insensitive and
 allow 1–40 ASCII letters, digits, underscores and hyphens. Channel and adapter
 reservations prevent competing servers; after a crash, stale sockets are
 replaced when the channel is reopened. Windows continues to use named pipes.
-Rust clients can use [cross-can](https://github.com/cyborg-dynamics-engineering/cross-can)'s
-`crosscan::mac_can::MacCan` with the same channel name. The socket directory
-keeps its original name for compatibility. PCAN is currently Windows only.
+The socket directory keeps its original name for compatibility. PCAN is currently Windows only.
+
+Rust clients can open the same channel with
+[cross-can](https://github.com/cyborg-dynamics-engineering/cross-can)
+using `crosscan::CyderCanMac` on macOS or `crosscan::CyderCanWindows` on Windows.
+On Linux, `crosscan::CyderCanLinux` uses SocketCAN directly.
 
 If `--list-adapters` is empty, check System Information → USB. Reconnect the
 adapters directly or try a different hub/cable if macOS cannot see them.
