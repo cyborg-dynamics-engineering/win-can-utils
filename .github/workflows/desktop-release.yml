@@ -1,0 +1,187 @@
+name: Prepare desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      delivery:
+        description: Download builds from Actions or prepare a draft release from main
+        type: choice
+        options:
+          - artifacts
+          - draft
+          - signed-draft
+        default: artifacts
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cyder-can-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            runner: windows-2025
+          - platform: macos-aarch64
+            runner: macos-15
+          - platform: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Require main for draft releases
+        if: inputs.delivery != 'artifacts' && github.ref != 'refs/heads/main'
+        shell: bash
+        run: |
+          echo '::error::Select main when preparing a draft release.'
+          exit 1
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Run hardware-free tests
+        run: cargo test --locked --package cyder-can-utils --all-targets
+      - name: Build installer and portable archive
+        run: node scripts/package-desktop.mjs ${{ matrix.platform }}
+      - name: Test Windows installation and removal
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-Item target/desktop/windows-x86_64/*.msi).FullName
+          $bin = Join-Path $env:ProgramFiles 'Cyder CAN Utils\bin'
+          function Get-MachinePaths {
+            [Environment]::GetEnvironmentVariable('Path', 'Machine').Split(';') |
+              ForEach-Object { $_.TrimEnd('\') }
+          }
+          function Invoke-Installer($action) {
+            $result = Start-Process msiexec.exe -ArgumentList "$action `"$msi`" /qn /norestart" -Wait -PassThru
+            if ($result.ExitCode -ne 0) { throw "msiexec $action failed with $($result.ExitCode)" }
+          }
+          Invoke-Installer '/i'
+          try {
+            if ($bin -notin (Get-MachinePaths)) { throw 'Missing system PATH entry' }
+            foreach ($tool in 'canserver','candump','cansend') {
+              $exe = Join-Path $bin "$tool.exe"
+              $source = (Get-FileHash "target/release/$tool.exe").Hash
+              if ((Get-FileHash $exe).Hash -ne $source) { throw "Unexpected installed $tool" }
+              & $exe --version
+              if ($LASTEXITCODE -ne 0) { throw "Cannot run $tool" }
+            }
+          } finally {
+            Invoke-Installer '/x'
+          }
+          if (Test-Path "$bin\canserver.exe") { throw 'Uninstall left tools installed' }
+          if ($bin -in (Get-MachinePaths)) {
+            throw 'Uninstall left the PATH entry'
+          }
+      - name: Test macOS installation on the runner
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          sudo installer -pkg target/desktop/*/*.pkg -target /
+          test "$(cat /etc/paths.d/cyder-can-utils)" = /Library/CyderCANUtils/bin
+          for tool in canserver candump cansend; do
+            cmp "target/release/$tool" "/Library/CyderCANUtils/bin/$tool"
+            "/Library/CyderCANUtils/bin/$tool" --version
+          done
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: target/desktop/${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.assemble.outputs.version }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - run: node --test scripts/desktop-release.test.mjs
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - id: assemble
+        name: Check all six assets and record SHA-256 digests
+        run: |
+          node scripts/desktop-release.mjs dist checksums
+          echo "Built from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  draft:
+    needs: checksums
+    if: >-
+      github.repository == 'cyborg-dynamics-engineering/cyder-can-utils' &&
+      github.ref == 'refs/heads/main' && inputs.delivery != 'artifacts'
+    runs-on: ubuntu-24.04
+    environment: desktop-release
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.checksums.outputs.version }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: SHA256SUMS
+          path: reviewed
+      - name: Verify reviewed assets and reject existing tags
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/v$VERSION"; then
+            echo "::error::v$VERSION already exists. Use a new version."
+            exit 1
+          fi
+          cd dist
+          sha256sum --check ../reviewed/SHA256SUMS
+      - name: Sign the six files with the Cyder release key
+        if: inputs.delivery == 'signed-draft'
+        env:
+          CYDER_RELEASE_PUBLIC_KEY: ${{ vars.CYDER_RELEASE_PUBLIC_KEY }}
+          CYDER_RELEASE_SIGNING_KEY: ${{ secrets.CYDER_RELEASE_SIGNING_KEY }}
+        run: node scripts/desktop-release.mjs dist sign
+      - name: Assemble unsigned draft
+        if: inputs.delivery == 'draft'
+        run: node scripts/desktop-release.mjs dist checksums
+      - name: Create a draft for manual review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cmp reviewed/SHA256SUMS dist/SHA256SUMS
+          gh release create "v$VERSION" dist/* --draft --target "$GITHUB_SHA" \
+            --title "Cyder CAN Utils v$VERSION" --generate-notes

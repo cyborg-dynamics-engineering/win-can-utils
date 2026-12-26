@@ -8,16 +8,9 @@ use win_can_utils::ipc::IpcCan;
 use std::num::ParseIntError;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Minimal clap-based parser for `candump` (argument parsing only).
-///
-/// This mirrors the common candump command-line switches (parsing only)
-/// and provides a structured configuration you can hook into real
-/// candump-like behaviour later.
-///
-/// See: candump manpage for option semantics.
+/// Display CAN frames from one or more local channels.
 #[derive(Debug, Parser)]
-#[command(name = "candump-rs")]
-#[command(about = "candump-compatible CLI parser (args only)")]
+#[command(name = "candump", version)]
 pub struct Args {
     /// timestamp type: a (absolute), d (delta), z (zero), A (absolute w date)
     #[arg(short = 't', value_name = "type")]

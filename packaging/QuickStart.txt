@@ -1,0 +1,26 @@
+Cyder CAN Utils
+
+The installer adds the tools to PATH. Open a new terminal after installation.
+For a portable copy, extract the entire archive. From its directory, prefix
+each command with ./ in Terminal or .\ in PowerShell.
+
+Check the installed version and list compatible gs_usb adapters.
+
+    canserver --version
+    canserver gsusb --list-adapters
+
+To use a configured test bus, substitute the adapter ID and correct bitrate.
+
+    canserver gsusb --device ADAPTER_ID --name can0 --bitrate 500000
+
+In another terminal, monitor traffic with candump can0. Use cansend --help
+for the transmit syntax. Only send frames on a bus you control.
+
+Windows PCAN adapters require the separate PCAN-Basic runtime from PEAK.
+No adapter driver, firmware or background service is installed.
+
+https://github.com/cyborg-dynamics-engineering/cyder-can-utils
+
+This package includes libusb under LGPL 2.1. See LICENSE-libusb.txt and
+the corresponding sources and local changes in vendor/libusb1-sys in the
+source release. The project is available under MIT or Apache 2.0.

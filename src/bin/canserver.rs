@@ -60,7 +60,9 @@ fn ipc_channel_exists(name: &str) -> std::io::Result<bool> {
     }
 }
 
+/// Share a CAN adapter with local readers and writers.
 #[derive(Parser, Debug)]
+#[command(name = "canserver", version)]
 struct Cli {
     /// Supported drivers: gsusb, pcan, slcan
     driver: String,

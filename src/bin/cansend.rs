@@ -4,7 +4,9 @@ use std::io;
 use tokio::time::{Duration, sleep};
 use win_can_utils::ipc::IpcCan;
 
+/// Send a CAN frame to a local channel.
 #[derive(Parser)]
+#[command(name = "cansend", version)]
 struct Args {
     /// CAN server name, e.g. can0
     channel: String,

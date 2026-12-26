@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Cyder CAN Utils @VERSION@</title>
+    <options customize="never" require-scripts="false" hostArchitectures="@ARCH@"/>
+    <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
+    <welcome file="Welcome.txt"/>
+    <conclusion file="Conclusion.txt"/>
+    <choices-outline>
+        <line choice="tools"/>
+    </choices-outline>
+    <choice id="tools" visible="false" title="Cyder CAN Utils">
+        <pkg-ref id="com.cyborgdynamics.cyder-can-utils"/>
+        <pkg-ref id="com.cyborgdynamics.cyder-can-utils.path"/>
+    </choice>
+    <pkg-ref id="com.cyborgdynamics.cyder-can-utils" version="@VERSION@" onConclusion="none">tools.pkg</pkg-ref>
+    <pkg-ref id="com.cyborgdynamics.cyder-can-utils.path" version="@VERSION@" onConclusion="none">path.pkg</pkg-ref>
+</installer-gui-script>
