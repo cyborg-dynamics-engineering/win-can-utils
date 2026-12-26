@@ -16,10 +16,19 @@ use super::context::{
 pub(crate) struct InterfaceInfo {
     pub(crate) interface: u8,
     pub(crate) alt_setting: u8,
+    pub(crate) has_alternates: bool,
     pub(crate) in_ep: u8,
     pub(crate) out_ep: u8,
     pub(crate) int_ep: Option<u8>,
     pub(crate) out_wmax: u16,
+}
+
+impl InterfaceInfo {
+    pub(crate) fn needs_set_interface(&self) -> bool {
+        // On macOS reselecting the only setting can desynchronize the USB
+        // data toggles and silently lose the first bulk transfer on reopen.
+        self.alt_setting != 0 || self.has_alternates || !cfg!(target_os = "macos")
+    }
 }
 
 struct ConfigDescriptor(*const libusb::libusb_config_descriptor);
@@ -76,7 +85,8 @@ unsafe fn find_gs_usb_interfaces(
 
                 let mut info = InterfaceInfo {
                     interface: descriptor.bInterfaceNumber,
-                    alt_setting: descriptor.bAlternateSetting, // ← capture it
+                    alt_setting: descriptor.bAlternateSetting,
+                    has_alternates: interface.num_altsetting > 1,
                     in_ep: 0,
                     out_ep: 0,
                     int_ep: None,
@@ -430,6 +440,7 @@ mod tests {
             info: Some(InterfaceInfo {
                 interface: 0,
                 alt_setting: 0,
+                has_alternates: false,
                 in_ep: 0x81,
                 out_ep: 2,
                 int_ep: None,
@@ -439,6 +450,17 @@ mod tests {
             serial_index: 0,
             descriptor_error: None,
         }
+    }
+
+    #[test]
+    fn only_skip_the_fixed_default_setting_on_macos() {
+        let mut info = candidate("001:001/0").info.unwrap();
+        assert_eq!(info.needs_set_interface(), !cfg!(target_os = "macos"));
+        info.has_alternates = true;
+        assert!(info.needs_set_interface());
+        info.has_alternates = false;
+        info.alt_setting = 1;
+        assert!(info.needs_set_interface());
     }
 
     fn opened(value: usize) -> Opened<usize> {

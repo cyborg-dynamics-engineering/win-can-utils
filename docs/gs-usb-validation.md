@@ -391,6 +391,30 @@ timing. Its upper bound is capped at 100%. This is an estimate, not an independe
 bus-analyzer measurement. The two adapters have different maximum transmit
 rates; use a lower bitrate to test saturation in both directions.
 
+## First frame after reopening on macOS, 26 December 2026
+
+On Apple Silicon, two adapters identifying as Cyder SH-C31A gs_usb shared an
+isolated, terminated 1 Mbit/s classic CAN bus. Fresh pairs of servers alternated
+three and two frames per direction. The v0.2.3 release lost the first frame in
+both directions in three of six sessions. The transmitting USB echo was also
+absent each time.
+
+The macOS driver now leaves an interface with only alternate setting zero
+alone after claiming it. This avoids a redundant SET_INTERFACE request that
+can desynchronise bulk transfers. Nonzero settings and interfaces with several
+alternates retain explicit selection. No warm-up frames or retries are sent.
+
+With the fix, all 60 first frames, all 150 frames overall and all 150 firmware
+echoes arrived across 30 fresh starts. Two additional readers per receiving
+channel verified 9,566 and 9,844 sequenced frames respectively in two ten-second
+runs, with zero missing frames, duplicates, payload errors or timestamp
+regressions. These checks concern startup and delivery at a moderate load.
+
+The opt-in hardware test now checks the peer's first received frame after
+every reopen before exercising cancellation with queued writes. Configure
+`GSUSB_TEST_A` and `GSUSB_TEST_B` with distinct device selectors on an
+isolated bus and run `cargo test --test gsusb_hardware -- --ignored --nocapture`.
+
 ## Hardware acceptance
 
 1. Compare release builds on the same Windows machine, USB port, firmware, and
