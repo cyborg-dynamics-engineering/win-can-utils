@@ -22,3 +22,26 @@ pub mod lin_can;
 
 #[cfg(target_os = "windows")]
 pub mod win_can;
+
+pub mod local;
+impl local::LocalCan {
+    pub fn open_read_only(channel: &str) -> std::io::Result<Self> {
+        Self::legacy(channel, true, false)
+    }
+
+    pub fn open_write_only(channel: &str) -> std::io::Result<Self> {
+        Self::legacy(channel, false, true)
+    }
+}
+
+impl CanInterface for local::LocalCan {
+    fn open(channel: &str) -> std::io::Result<Self> {
+        Self::legacy(channel, true, true)
+    }
+    async fn read_frame(&mut self) -> std::io::Result<CanFrame> {
+        self.read().await
+    }
+    async fn write_frame(&mut self, frame: CanFrame) -> std::io::Result<()> {
+        self.write(frame).await
+    }
+}

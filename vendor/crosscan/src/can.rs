@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "WireFrame")]
 pub struct CanFrame {
     id: u32,
     data: [u8; 8],
@@ -14,6 +15,44 @@ pub struct CanFrame {
     is_rtr: bool,
     is_error: bool,
     timestamp: Option<u64>,
+}
+
+// Preserve the original field order and bincode representation. All incoming
+// frames must pass the same checks as frames created through the public API.
+#[derive(Deserialize)]
+struct WireFrame {
+    id: u32,
+    data: [u8; 8],
+    dlc: usize,
+    is_extended: bool,
+    is_rtr: bool,
+    is_error: bool,
+    timestamp: Option<u64>,
+}
+
+impl TryFrom<WireFrame> for CanFrame {
+    type Error = &'static str;
+
+    fn try_from(raw: WireFrame) -> Result<Self, Self::Error> {
+        let data = raw.data.get(..raw.dlc).ok_or("DLC exceeds eight")?;
+        let mut frame = if raw.is_error {
+            if raw.is_extended || raw.is_rtr || raw.dlc != 0 {
+                return Err("Invalid CAN error flags or DLC");
+            }
+            Self::new_error(raw.id)?
+        } else if raw.is_rtr {
+            if data.iter().any(|&byte| byte != 0) {
+                return Err("Remote frames cannot contain data");
+            }
+            Self::new_remote(raw.id, raw.dlc, raw.is_extended)?
+        } else if raw.is_extended {
+            Self::new_eff(raw.id, data)?
+        } else {
+            Self::new(raw.id, data)?
+        };
+        frame.set_timestamp(raw.timestamp);
+        Ok(frame)
+    }
 }
 
 impl CanFrame {
@@ -162,6 +201,12 @@ impl Into<socketcan::CanFrame> for CanFrame {
     fn into(self) -> socketcan::CanFrame {
         use socketcan::{self, EmbeddedFrame};
 
+        if self.is_error() {
+            return socketcan::CanFrame::Error(
+                socketcan::CanErrorFrame::new_error(self.id(), self.data()).unwrap(),
+            );
+        }
+
         let sc_id = if self.is_extended() {
             match socketcan::ExtendedId::new(self.id()) {
                 Some(ext_id) => Ok(socketcan::Id::Extended(ext_id)),
@@ -181,11 +226,6 @@ impl Into<socketcan::CanFrame> for CanFrame {
         }
         .unwrap();
 
-        if self.is_error() {
-            return socketcan::CanFrame::Error(
-                socketcan::CanErrorFrame::new_error(self.id(), self.data()).unwrap(),
-            );
-        }
         if self.is_rtr() {
             return socketcan::CanFrame::Remote(
                 socketcan::CanRemoteFrame::new(sc_id, self.data()).unwrap(),

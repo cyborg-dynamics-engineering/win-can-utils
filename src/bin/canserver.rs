@@ -1,17 +1,17 @@
-use bincode;
 use clap::Parser;
+#[cfg(test)]
 use crosscan::can::CanFrame;
 use serialport::available_ports;
+use std::io;
 use std::io::IsTerminal;
-use std::process::exit;
 use std::sync::Arc;
 use tokio::signal;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
-use tokio::time::Duration;
 #[cfg(windows)]
 use win_can_utils::PcanDriver;
+use win_can_utils::drivers::gs_usb::AdapterSelector;
 use win_can_utils::instance_lock::InstanceLock;
+use win_can_utils::thread_manager_async::{CanServerConfig, PendingTx};
 use win_can_utils::{CanDriver, GsUsbDriver, SlcanDriver, thread_manager_async};
 
 #[path = "canserver/adapters.rs"]
@@ -21,6 +21,7 @@ mod adapters;
 /// starts from choosing the same name; pipe checks also detect older servers.
 fn reserve_channel(requested: Option<&str>, base: &str) -> std::io::Result<(String, InstanceLock)> {
     if let Some(name) = requested.filter(|name| !name.eq_ignore_ascii_case("auto")) {
+        crosscan::local::endpoint(name, "in")?;
         let reservation = InstanceLock::acquire("pipe", name)?;
         if ipc_channel_exists(name)? {
             return Err(std::io::Error::new(
@@ -49,7 +50,8 @@ fn reserve_channel(requested: Option<&str>, base: &str) -> std::io::Result<(Stri
 fn ipc_channel_exists(name: &str) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
-        Ok(std::path::Path::new(&format!(r"\\.\pipe\can_{name}_in")).exists())
+        let endpoint = crosscan::local::endpoint(name, "in")?;
+        Ok(std::path::Path::new(&format!(r"\\.\pipe\{endpoint}")).exists())
     }
     #[cfg(unix)]
     {
@@ -68,6 +70,12 @@ struct Cli {
     /// gs_usb adapter ID (bus:address/interface), serial number, or product name
     #[arg(long, conflicts_with = "channel")]
     device: Option<String>,
+    /// Exact gs_usb serial number, optionally followed by /interface
+    #[arg(long, conflicts_with_all = ["channel", "device", "index"])]
+    serial: Option<String>,
+    /// One-based gs_usb position in --list-adapters
+    #[arg(long, conflicts_with_all = ["channel", "device"])]
+    index: Option<std::num::NonZeroUsize>,
     /// IPC name, e.g. can0; defaults to the next free canN with --device or auto
     #[arg(long)]
     name: Option<String>,
@@ -82,7 +90,7 @@ struct Cli {
 #[cfg(windows)]
 async fn init_pcan(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
     // Try to open the PCAN channel (e.g., "USBBUS1")
-    let mut pcan_driver = if cli.channel.to_ascii_uppercase() == "AUTO" {
+    let mut pcan_driver = if cli.channel.eq_ignore_ascii_case("auto") {
         // Try common PCAN channels in order
         let common_channels = [
             "USBBUS1", "USBBUS2", "USBBUS3", "USBBUS4", "PCIBUS1", "PCIBUS2", "LANBUS1", "LANBUS2",
@@ -147,7 +155,7 @@ async fn init_pcan(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
 }
 
 async fn init_slcan(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
-    let mut slcan_driver = if cli.channel.to_ascii_lowercase() == "auto" {
+    let mut slcan_driver = if cli.channel.eq_ignore_ascii_case("auto") {
         // Enumerate all serial ports on the system
         let ports = available_ports().map_err(|e| {
             std::io::Error::new(
@@ -260,8 +268,13 @@ async fn init_gsusb(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
     })?;
 
     let requested = cli.device.as_deref().unwrap_or(&cli.channel);
-    let identifier = if requested.eq_ignore_ascii_case("auto") {
-        tokio::task::spawn_blocking(|| {
+    let selected;
+    let selector = if let Some(serial) = &cli.serial {
+        AdapterSelector::Serial(serial)
+    } else if let Some(index) = cli.index {
+        AdapterSelector::Index(index)
+    } else if requested.eq_ignore_ascii_case("auto") {
+        selected = tokio::task::spawn_blocking(|| {
             let connected = GsUsbDriver::list_adapters()?;
             adapters::select_adapter(
                 &connected,
@@ -271,13 +284,14 @@ async fn init_gsusb(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
             )
         })
         .await
-        .map_err(std::io::Error::other)??
+        .map_err(std::io::Error::other)??;
+        AdapterSelector::Device(&selected)
     } else {
-        requested.to_owned()
+        AdapterSelector::Device(requested)
     };
     // Availability can change after the menu; open the chosen ID again and
     // report a race instead of silently substituting a different adapter.
-    let mut driver = GsUsbDriver::open(&identifier).await?;
+    let mut driver = GsUsbDriver::open_selected(selector).await?;
     driver.close_channel().await?;
 
     println!("gs_usb connected to {}", driver.device_label());
@@ -311,102 +325,79 @@ async fn initialize_driver(cli: &Cli) -> std::io::Result<Box<dyn CanDriver>> {
     }
 }
 
-/// Spawn background tasks responsible for reading and writing the IPC pipes.
-///
-/// The caller receives the sender towards the writer and the receiver from the
-/// reader so it can bridge the IPC traffic with the CAN driver.
-fn spawn_ipc_tasks(
-    channel_name: String,
-    driver: Arc<Mutex<Box<dyn CanDriver>>>,
-) -> std::io::Result<(
-    mpsc::Sender<Vec<u8>>,
-    mpsc::Receiver<CanFrame>,
-    tokio::task::JoinSet<std::io::Result<()>>,
-)> {
-    let (tx_out_pipe, rx_out_pipe) = mpsc::channel::<Vec<u8>>(100);
-    let (tx_in_pipe, rx_in_pipe) = mpsc::channel::<CanFrame>(100);
-
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(thread_manager_async::start_ipc_reader(
-        channel_name.clone(),
-        tx_in_pipe,
-    ));
-
-    tasks.spawn(thread_manager_async::start_ipc_writer(
-        channel_name.clone(),
-        rx_out_pipe,
-    ));
-
-    tasks.spawn(async move {
-        let config = thread_manager_async::CanServerConfig {
-            bitrate: driver.lock().await.get_bitrate().await,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-        };
-        thread_manager_async::start_ipc_config_handler(channel_name, config).await
-    });
-
-    Ok((tx_out_pipe, rx_in_pipe, tasks))
-}
-
-/// Consume CAN frames received from the IPC pipe and forward them to the driver.
 async fn forward_pipe_to_can(
-    mut rx_in_pipe: mpsc::Receiver<CanFrame>,
-    driver: Arc<Mutex<Box<dyn CanDriver>>>,
-) {
-    while let Some(frame) = rx_in_pipe.recv().await {
-        let mut d = driver.lock().await;
-        if let Err(e) = d.send_frame(&frame).await {
-            eprintln!("Failed to send CAN frame: {:?}", e);
+    mut rx: mpsc::Receiver<PendingTx>,
+    driver: Arc<dyn CanDriver>,
+) -> io::Result<()> {
+    while let Some(request) = rx.recv().await {
+        if tokio::time::Instant::now() >= request.deadline {
+            eprintln!(
+                "Discarding expired CAN transmission for ID {:#x}",
+                request.frame.id()
+            );
+            continue;
+        }
+        // Never retry a write that may have reached the device. An interrupted
+        // serial command may be partial, so do not reuse the driver on failure.
+        tokio::time::timeout_at(request.deadline, driver.send_frame(&request.frame))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "CAN transmission timed out"))??;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "CAN input listener closed",
+    ))
+}
+
+async fn forward_can_to_pipe(
+    driver: Arc<dyn CanDriver>,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> io::Result<()> {
+    let receive_notifier = driver.receive_notifier();
+    loop {
+        let frames = driver.read_frames().await?;
+        if frames.is_empty() {
+            if let Some(notifier) = &receive_notifier {
+                notifier.notified().await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+        for frame in frames {
+            let mut data = bincode::serde::encode_to_vec(frame, bincode::config::standard())
+                .map_err(io::Error::other)?;
+            let len = u8::try_from(data.len()).map_err(io::Error::other)?;
+            data.insert(0, len);
+            tx.send(data).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "CAN output listener closed")
+            })?;
         }
     }
 }
 
-/// Forward CAN frames, waiting outside the driver lock when RX can signal readiness.
-async fn forward_can_to_pipe(
-    driver: Arc<Mutex<Box<dyn CanDriver>>>,
-    tx_out_pipe: mpsc::Sender<Vec<u8>>,
-) {
-    let receive_notifier = driver.lock().await.receive_notifier();
-    loop {
-        let result = {
-            let mut driver = driver.lock().await;
-            driver.read_frames().await
-        };
-        match result {
-            Ok(frames) => {
-                if frames.is_empty() {
-                    if let Some(notifier) = &receive_notifier {
-                        notifier.notified().await;
-                    } else {
-                        tokio::task::yield_now().await;
-                    }
-                    continue;
-                }
-                for frame in frames {
-                    if let Ok(mut data) =
-                        bincode::serde::encode_to_vec(frame, bincode::config::standard())
-                    {
-                        if data.len() > (u8::MAX as usize) {
-                            eprintln!("Serialized CanFrame too large: {}", data.len());
-                            continue;
-                        }
-                        let mut msg = vec![data.len() as u8];
-                        msg.append(&mut data);
-                        // Preserve bursts when the bounded pipe queue is full.
-                        // The driver lock has already been released, so TX is
-                        // still available while the pipe applies backpressure.
-                        if tx_out_pipe.send(msg).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("Failed to read frames from CAN driver: {:?}", e);
-                break;
-            }
-        }
-    }
+async fn serve(channel: &str, driver: &Arc<dyn CanDriver>) -> io::Result<()> {
+    let (output, outgoing) = mpsc::channel(100);
+    let (incoming, input) = mpsc::channel(100);
+    let config = CanServerConfig {
+        bitrate: driver.get_bitrate().await,
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let mut tasks = thread_manager_async::start_server(channel, config, incoming, outgoing)?;
+    tasks.spawn(forward_pipe_to_can(input, driver.clone()));
+    tasks.spawn(forward_can_to_pipe(driver.clone(), output));
+    println!("Created CAN server: {channel}");
+
+    let result = tokio::select! {
+        interrupted = signal::ctrl_c() => interrupted,
+        finished = tasks.join_next() => match finished {
+            Some(Ok(Err(e))) => Err(e),
+            Some(Err(e)) => Err(io::Error::other(e)),
+            _ => Err(io::Error::other("CAN server task stopped unexpectedly")),
+        },
+    };
+    // Retire tasks and socket paths before releasing the resource reservations.
+    tasks.shutdown().await;
+    result
 }
 
 #[tokio::main]
@@ -415,10 +406,15 @@ async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
 
     let is_gsusb = matches!(cli.driver.to_ascii_lowercase().as_str(), "gsusb" | "gs_usb");
-    if !is_gsusb && (cli.device.is_some() || cli.list_adapters) {
+    if !is_gsusb
+        && (cli.device.is_some()
+            || cli.index.is_some()
+            || cli.serial.is_some()
+            || cli.list_adapters)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "--device and --list-adapters currently apply to gsusb.",
+            "--device, --serial, --index and --list-adapters apply only to gsusb.",
         ));
     }
     if cli.list_adapters {
@@ -427,72 +423,24 @@ async fn main() -> std::io::Result<()> {
             &mut std::io::stdout().lock(),
         );
     }
-    let legacy_name =
-        (cfg!(windows) && cli.device.is_none() && !cli.channel.eq_ignore_ascii_case("auto"))
-            .then_some(cli.channel.as_str());
+    let legacy_name = (cfg!(windows)
+        && cli.device.is_none()
+        && !cli.channel.eq_ignore_ascii_case("auto")
+        && crosscan::local::endpoint(&cli.channel, "in").is_ok())
+    .then_some(cli.channel.as_str());
     let (channel_name, _channel_reservation) =
         reserve_channel(cli.name.as_deref().or(legacy_name), "can")?;
 
-    // Initialize the requested CAN driver implementation.
-    let driver = match initialize_driver(&cli).await {
-        Ok(driver) => Arc::new(Mutex::new(driver)),
-        Err(e) => {
-            eprintln!("{}", e.to_string());
-            exit(1);
-        }
-    };
-
-    let (tx_out_pipe, rx_in_pipe, mut ipc_tasks) =
-        spawn_ipc_tasks(channel_name.clone(), driver.clone())?;
-
-    println!("\nCreated CAN server: {}", channel_name);
-
-    // Task to bridge IPC traffic into the CAN driver.
-    let mut task_in = tokio::spawn(forward_pipe_to_can(rx_in_pipe, driver.clone()));
-
-    // Task to bridge CAN traffic out to the IPC pipe.
-    let mut task_out = tokio::spawn(forward_can_to_pipe(driver.clone(), tx_out_pipe));
-
-    // Wait for ctrl+c OR a task finishing
-    tokio::select! {
-        _ = signal::ctrl_c() => {
-            println!("Ctrl+C received, shutting down...");
-        }
-        res = ipc_tasks.join_next() => {
-            eprintln!("IPC task ended: {res:?}");
-        }
-        res = &mut task_in => {
-            if let Err(e) = res { eprintln!("Incoming task panicked: {:?}", e); }
-            println!("Incoming task ended.");
-        }
-        res = &mut task_out => {
-            if let Err(e) = res { eprintln!("Outgoing task panicked: {:?}", e); }
-            println!("Outgoing task ended.");
-        }
-    }
-
-    // stop worker tasks first so they release the mutex
-    task_in.abort();
-    task_out.abort();
-
-    // (optional) give them a moment to unwind
-    let _ = tokio::time::timeout(Duration::from_millis(200), async {
-        let _ = task_in.await;
-        let _ = task_out.await;
-    })
-    .await;
-
-    // Remove socket endpoints before releasing the channel reservation.
-    ipc_tasks.shutdown().await;
-
-    // now it's safe to close the driver (no one holds the lock)
-    if let Err(e) = driver.lock().await.close_channel().await {
-        eprintln!("Failed to close CAN driver: {:?}", e);
-    } else {
-        println!("CAN driver closed.");
-    }
-
-    Ok(())
+    let mut driver: Arc<dyn CanDriver> = Arc::from(initialize_driver(&cli).await?);
+    let result = serve(&channel_name, &driver).await;
+    // Close on bind failure, task failure and Ctrl+C. Keep the original failure.
+    let driver = Arc::get_mut(&mut driver)
+        .ok_or_else(|| io::Error::other("Driver still in use after shutdown"))?;
+    let close = tokio::time::timeout(std::time::Duration::from_secs(3), driver.close_channel())
+        .await
+        .map_err(io::Error::from)
+        .and_then(std::convert::identity);
+    result.and(close)
 }
 
 #[cfg(test)]
@@ -500,16 +448,16 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::collections::VecDeque;
-    use std::io;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
-    use tokio::time::{sleep, timeout};
+    use tokio::time::{Duration, sleep, timeout};
 
     #[derive(Default)]
     struct TestState {
         frames: StdMutex<VecDeque<CanFrame>>,
         sent: StdMutex<Vec<CanFrame>>,
+        fail_read: bool,
         reads: AtomicUsize,
         ready: Arc<Notify>,
         read_started: Notify,
@@ -518,7 +466,7 @@ mod tests {
     struct TestDriver {
         state: Arc<TestState>,
         // Enqueue during an empty read to exercise the read/wait race.
-        frame_during_read: Option<CanFrame>,
+        frame_during_read: StdMutex<Option<CanFrame>>,
     }
 
     #[async_trait]
@@ -539,23 +487,30 @@ mod tests {
             Ok(())
         }
 
-        async fn send_frame(&mut self, frame: &CanFrame) -> io::Result<()> {
+        async fn send_frame(&self, frame: &CanFrame) -> io::Result<()> {
             self.state.sent.lock().unwrap().push(frame.clone());
             Ok(())
         }
 
-        async fn read_frames(&mut self) -> io::Result<Vec<CanFrame>> {
+        async fn read_frames(&self) -> io::Result<Vec<CanFrame>> {
+            if self.state.fail_read {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "test adapter disconnected",
+                ));
+            }
             self.state.reads.fetch_add(1, Ordering::SeqCst);
             self.state.read_started.notify_one();
             let mut queue = self.state.frames.lock().unwrap();
             let count = queue.len().min(1024);
             let frames: Vec<_> = queue.drain(..count).collect();
-            match (frames.is_empty(), self.frame_during_read.take()) {
+            let mut pending = self.frame_during_read.lock().unwrap();
+            match (frames.is_empty(), pending.take()) {
                 (true, Some(frame)) => {
                     queue.push_back(frame);
                     self.state.ready.notify_one();
                 }
-                (_, frame) => self.frame_during_read = frame,
+                (_, frame) => *pending = frame,
             }
             Ok(frames)
         }
@@ -568,11 +523,11 @@ mod tests {
     fn test_driver(
         state: &Arc<TestState>,
         frame_during_read: Option<CanFrame>,
-    ) -> Arc<Mutex<Box<dyn CanDriver>>> {
-        Arc::new(Mutex::new(Box::new(TestDriver {
+    ) -> Arc<dyn CanDriver> {
+        Arc::new(TestDriver {
             state: state.clone(),
-            frame_during_read,
-        })))
+            frame_during_read: StdMutex::new(frame_during_read),
+        })
     }
 
     async fn next_frame(rx: &mut mpsc::Receiver<Vec<u8>>) -> CanFrame {
@@ -604,7 +559,7 @@ mod tests {
 
         let frame = CanFrame::new(0x123, &[1, 2, 3]).unwrap();
         timeout(Duration::from_secs(2), async {
-            driver.lock().await.send_frame(&frame).await.unwrap();
+            driver.send_frame(&frame).await.unwrap();
         })
         .await
         .expect("idle RX held the driver lock");
@@ -652,7 +607,7 @@ mod tests {
             .await
             .unwrap();
         timeout(Duration::from_secs(2), async {
-            driver.lock().await.send_frame(&expected[0]).await.unwrap();
+            driver.send_frame(&expected[0]).await.unwrap();
         })
         .await
         .expect("pipe backpressure held the driver lock");
@@ -662,5 +617,78 @@ mod tests {
         assert!(rx.try_recv().is_err(), "duplicate frames");
         forwarder.abort();
         let _ = forwarder.await;
+    }
+
+    #[test]
+    fn selector_flags_are_exclusive_and_one_based() {
+        assert!(Cli::try_parse_from(["canserver", "gsusb", "--index", "0"]).is_err());
+        assert!(
+            Cli::try_parse_from(["canserver", "gsusb", "--index", "2", "--device", "1"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["canserver", "gsusb", "--serial", "1", "--channel", "auto"])
+                .is_err()
+        );
+        assert_eq!(
+            Cli::try_parse_from(["canserver", "gsusb", "--index", "1"])
+                .unwrap()
+                .index
+                .unwrap()
+                .get(),
+            1
+        );
+        assert_eq!(
+            Cli::try_parse_from(["canserver", "gsusb", "--serial", "00001"])
+                .unwrap()
+                .serial
+                .as_deref(),
+            Some("00001")
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_transmit_is_never_sent() {
+        let state = Arc::new(TestState::default());
+        let (tx, rx) = mpsc::channel(2);
+        let now = tokio::time::Instant::now();
+        let valid = CanFrame::new(2, &[]).unwrap();
+        tx.send(PendingTx {
+            frame: CanFrame::new(1, &[]).unwrap(),
+            deadline: now,
+        })
+        .await
+        .unwrap();
+        tx.send(PendingTx {
+            frame: valid.clone(),
+            deadline: now + Duration::from_secs(1),
+        })
+        .await
+        .unwrap();
+        drop(tx);
+        assert!(
+            forward_pipe_to_can(rx, test_driver(&state, None))
+                .await
+                .is_err()
+        );
+        assert_eq!(*state.sent.lock().unwrap(), [valid]);
+    }
+
+    #[tokio::test]
+    async fn fatal_driver_failure_is_reported_and_server_is_released() {
+        let name = format!("failure{}", std::process::id());
+        let _lock = InstanceLock::acquire("pipe", &name).unwrap();
+        let state = Arc::new(TestState {
+            fail_read: true,
+            ..Default::default()
+        });
+        let mut driver = test_driver(&state, None);
+        for _ in 0..2 {
+            let error = timeout(Duration::from_secs(3), serve(&name, &driver))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+            assert!(Arc::get_mut(&mut driver).is_some());
+        }
     }
 }

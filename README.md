@@ -119,7 +119,7 @@ For gs_usb, `canserver gsusb --list-adapters` lists connected adapters, includin
 ones that are busy, inaccessible, or have an unsupported USB driver. Starting
 with `canserver gsusb --bitrate 1000000` opens the sole available adapter when
 only one is connected. When several are connected, it displays the list and
-prompts for an available adapter. Scripts must select explicitly with `--device`.
+prompts for an available adapter. Scripts with multiple adapters must specify `--device`, `--serial` or `--index`.
 
 Run a separate server for each adapter, with independent IPC names:
 
@@ -130,8 +130,18 @@ canserver gsusb --device 003:014/0 --name can0 --bitrate 1000000
 canserver gsusb --device 003:015/0 --name can1 --bitrate 1000000
 ```
 
-Use the IDs from your own list; USB addresses can change after reconnection.
-`--device` also accepts a serial number or product name (optionally `/interface`).
+Use the IDs from your own list. USB addresses and list positions can change
+after reconnection. Choose exactly one selector.
+
+- `--serial 000123` selects a serial number, preserving leading zeros. Prefer
+  this in scripts when each adapter has a unique serial.
+- `--index 1` selects the first entry shown by `--list-adapters`, including
+  unavailable entries in the numbering. An unavailable selection fails.
+- `--device 003:014/0` selects a USB location. A unique serial or product name
+  also works, optionally followed by `/interface`. Multiple matching available
+  interfaces produce an error. Numeric identifiers are no longer zero-based
+  indices. Replace an old index of `0` with `--index 1`.
+
 When `--name` is omitted, servers reserve the next free `canN` atomically.
 Another server cannot claim the same adapter interface or IPC name. Each selected
 USB interface must expose gs_usb bulk endpoints; a DFU interface is not a CAN
@@ -139,14 +149,42 @@ interface. Legacy `--channel` selectors remain supported.
 
 The gs_usb receive path keeps 64 asynchronous USB reads queued. USB completion
 wakes the receiver immediately; an idle `canserver` waits for a frame notification
-outside the driver lock, leaving transmit and control commands available. It does
+while the transmit task remains available. It does
 not add a sleep between CAN frames. Completed reads are parsed in submission order
 to preserve frame fragments and hardware timestamps.
 
-The bounded IPC queue applies backpressure instead of silently discarding frames
-when it fills. A connected reader must still keep up with sustained bus traffic:
-the host and adapter buffers are finite, so an absent or persistently slow reader
-can eventually cause adapter overflow.
+#### Sharing a channel
+
+On Windows and macOS, start one `canserver` per adapter. Multiple programs
+can read and write the same channel at once. For example, run `candump can0`
+in two terminals while another application sends through `can0`. Each reader
+receives the full live stream from the adapter in order. Frames received
+without readers are discarded. Connecting does not replay past traffic.
+
+Each reader has a 4,096-frame queue. If it fills, the server logs the overflow
+and closes that reader's connection. Reconnect to resume live reception.
+Other readers and writers continue independently. The server handles up to
+128 active connections per direction, with a duplex client using one of each.
+
+Writers share a bounded transmit queue. Frames from one writer keep their
+order, while frames from different writers can interleave. A full queue
+applies backpressure to writers. Sending does not generate a local echo.
+The server starts a two-second deadline when it reads the first bytes of a
+frame. It discards expired queue entries and closes stalled partial writers.
+An IPC write alone cannot confirm transmission on the physical bus.
+
+The tools and current async cross-can clients check for an available slot before
+use. A full server returns a busy error. Older clients retain their frame format
+and are disconnected on overload. Channel names are case-insensitive, with
+hyphens and underscores distinct. Upgrade both sides for Windows names containing
+hyphens or any channel ending in `_config`. These previously risked collisions.
+
+The readiness message appears after all endpoints bind. Fatal driver and listener
+failures close the server with a nonzero status. `candump` also exits nonzero
+if an established stream disconnects. Reopen the channel after investigating
+the failure. A gap in recorded traffic is possible during reconnection.
+
+#### USB transmit behavior
 
 Transmits queue up to ten asynchronous USB writes in submission order. A credit
 returns only after both USB completion and its firmware echo. `send_frame`

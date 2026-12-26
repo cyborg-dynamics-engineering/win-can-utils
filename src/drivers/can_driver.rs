@@ -16,9 +16,11 @@ pub trait CanDriver: Send + Sync {
 
     /// Submit a frame. Success can mean queue admission, not a CAN acknowledgement.
     /// Background transport failures are reported by subsequent driver operations.
-    async fn send_frame(&mut self, frame: &CanFrame) -> io::Result<()>;
+    async fn send_frame(&self, frame: &CanFrame) -> io::Result<()>;
 
-    async fn read_frames(&mut self) -> io::Result<Vec<CanFrame>>;
+    /// May run concurrently with send_frame. Drivers that wait for input must
+    /// keep receive state independent of the transmit path.
+    async fn read_frames(&self) -> io::Result<Vec<CanFrame>>;
 
     /// Optional wake signal for a nonblocking `read_frames` implementation.
     ///

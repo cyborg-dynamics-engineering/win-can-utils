@@ -1,6 +1,12 @@
 //! Per-user local IPC paths shared by the server and clients.
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::net::UnixListener;
 use std::{fs, io, path::PathBuf};
+use std::{
+    future::poll_fn,
+    task::{Poll, ready},
+};
+use tokio::io::unix::AsyncFd;
 
 pub fn runtime_dir() -> io::Result<PathBuf> {
     let uid = unsafe { libc::geteuid() };
@@ -22,52 +28,69 @@ pub fn runtime_dir() -> io::Result<PathBuf> {
 }
 
 pub fn socket_path(channel: &str, direction: &str) -> io::Result<PathBuf> {
-    if channel.is_empty()
-        || channel.len() > 40
-        || !channel
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        || !matches!(direction, "in" | "out" | "config_out")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "IPC names must be 1-40 ASCII letters, digits, underscores or hyphens; use --name can0 for a serial device",
-        ));
-    }
-    Ok(runtime_dir()?.join(format!(
-        "can_{}_{direction}.sock",
-        channel.to_ascii_lowercase()
-    )))
+    let name = crosscan::local::endpoint(channel, direction)?;
+    Ok(runtime_dir()?.join(format!("{name}.sock")))
 }
 
 /// Own a listening socket and remove it on normal task cancellation/shutdown.
 /// The caller must hold the channel's InstanceLock before binding.
 pub(crate) struct Listener {
-    listener: tokio::net::UnixListener,
+    listener: AsyncFd<UnixListener>,
     path: PathBuf,
+    inode: u64,
 }
 impl Listener {
     pub(crate) fn bind(channel: &str, direction: &str) -> io::Result<Self> {
         let path = socket_path(channel, direction)?;
-        // A crashed server can leave a socket inode behind. Channel ownership
-        // guarantees that no other current server is using this path.
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+        // Never unlink a live endpoint (including one owned by an older server).
+        let listener = match UnixListener::bind(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                use std::os::unix::fs::FileTypeExt;
+                if !fs::symlink_metadata(&path)?.file_type().is_socket() {
+                    return Err(e);
+                }
+                let probe = std::os::unix::net::UnixStream::connect(&path);
+                if !matches!(probe, Err(ref err) if err.kind() == io::ErrorKind::ConnectionRefused)
+                {
+                    return Err(e);
+                }
+                fs::remove_file(&path)?;
+                UnixListener::bind(&path)?
+            }
+            other => other?,
+        };
+        listener.set_nonblocking(true)?;
         Ok(Self {
-            listener: tokio::net::UnixListener::bind(&path)?,
+            listener: AsyncFd::new(listener)?,
+            inode: fs::symlink_metadata(&path)?.ino(),
             path,
         })
     }
-    pub(crate) async fn accept(&self) -> io::Result<tokio::net::UnixStream> {
-        self.listener.accept().await.map(|(stream, _)| stream)
+    pub(crate) async fn accept(&mut self) -> io::Result<tokio::net::UnixStream> {
+        // A local connect can already have returned before Tokio reports
+        // readiness. Check the backlog before dispatching a concurrent frame.
+        let (stream, _) = poll_fn(|cx| {
+            match self.listener.get_ref().accept() {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                result => return Poll::Ready(result),
+            }
+            loop {
+                let mut guard = ready!(self.listener.poll_read_ready(cx))?;
+                if let Ok(result) = guard.try_io(|fd| fd.get_ref().accept()) {
+                    return Poll::Ready(result);
+                }
+            }
+        })
+        .await?;
+        stream.set_nonblocking(true)?;
+        tokio::net::UnixStream::from_std(stream)
     }
 }
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -83,7 +106,7 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(&path)?;
         drop(stale);
         assert!(path.exists());
-        let listener = Listener::bind(&channel, "in")?;
+        let mut listener = Listener::bind(&channel, "in")?;
         let client = tokio::net::UnixStream::connect(&path).await?;
         let _server = listener.accept().await?;
         drop(client);

@@ -43,8 +43,8 @@ struct Received {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(args.seconds > 0, "--seconds must be positive");
-    let mut writer = IpcCan::open_write_only(&args.source)?;
-    let mut reader = IpcCan::open_read_only(&args.destination)?;
+    let mut writer = IpcCan::connect_writer(&args.source).await?;
+    let mut reader = IpcCan::connect_reader(&args.destination).await?;
     let received = Arc::new(Mutex::new(Received::default()));
     let receiver_stats = received.clone();
     let receiver = tokio::spawn(async move {
