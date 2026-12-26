@@ -627,16 +627,18 @@ impl GsUsbDriver {
         let _ = handle.set_auto_detach_kernel_driver(true);
         handle.claim_interface(info.interface as i32)?;
 
-        let rc = unsafe {
-            libusb1_sys::libusb_set_interface_alt_setting(
-                handle.raw(),
-                info.interface as i32,
-                info.alt_setting as i32,
-            )
-        };
+        if info.needs_set_interface() {
+            let rc = unsafe {
+                libusb1_sys::libusb_set_interface_alt_setting(
+                    handle.raw(),
+                    info.interface as i32,
+                    info.alt_setting as i32,
+                )
+            };
 
-        if rc < 0 {
-            return Err(map_libusb_error(rc));
+            if rc < 0 {
+                return Err(map_libusb_error(rc));
+            }
         }
 
         log::info!(
