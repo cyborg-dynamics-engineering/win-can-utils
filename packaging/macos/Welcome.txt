@@ -1,0 +1,7 @@
+Cyder CAN Utils
+
+Connect a USB CAN adapter with canserver, monitor traffic with candump and send frames with cansend.
+
+This installer adds all three commands to /Library/CyderCANUtils/bin and makes them available in new login shells for all users.
+
+Quit any running copies before upgrading. No background service starts and no USB driver is installed.

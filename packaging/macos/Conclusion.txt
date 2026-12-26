@@ -1,0 +1,8 @@
+Open a new Terminal window and check your installation.
+
+    canserver --version
+    canserver gsusb --list-adapters
+
+Use canserver --help, candump --help or cansend --help for the available options.
+
+If your shell has a custom PATH, add /Library/CyderCANUtils/bin to it.

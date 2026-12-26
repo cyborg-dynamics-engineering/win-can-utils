@@ -22,24 +22,42 @@ Currently supported adapters include:
   - [Developers](#developers)
     - [Contribution](#contribution)
     - [Install from Source (Cargo)](#install-from-source-cargo)
-    - [Generating an MSI Installer](#generating-an-msi-installer)
+    - [Desktop builds and releases](#desktop-builds-and-releases)
 
 ## Installation
 
-1. Download the latest `.msi` installer from the [Releases](https://github.com/Cyborg-Dynamics-Engineering/cyder-can-utils/releases) page.
-2. Run the installer and follow the setup prompts.  
-3. If using a PEAK-System adapter, install the optional `PCANBasic.dll` runtime dependency (see [PCAN-Basic Dependency](#pcan-basic-dependency)).  
+Choose an installer or portable archive from
+[Releases](https://github.com/cyborg-dynamics-engineering/cyder-can-utils/releases).
+Each includes `canserver`, `candump` and `cansend`. Verify the download against
+`SHA256SUMS` and close running copies before upgrading.
 
-> **Tip:** Run the installer with **administrator privileges** to avoid driver or permission issues.
+| Computer | Installer | Portable archive |
+| --- | --- | --- |
+| Windows x64 | `windows-x86_64.msi` | `windows-x86_64.zip` |
+| Mac with Apple Silicon | `macos-aarch64.pkg` | `macos-aarch64.tar.gz` |
+| Mac with Intel | `macos-x86_64.pkg` | `macos-x86_64.tar.gz` |
+
+Filenames start with `cyder-can-utils-<version>-`. For portable use, extract
+the whole archive and prefix commands with `./` in Terminal or `.\` in
+PowerShell. You can also [build from source](#install-from-source-cargo).
+
+### Windows
+
+Run the MSI as an administrator. Leave **Add commands to PATH** selected
+to use the tools from a new terminal. The default binary directory is
+`C:\Program Files\Cyder CAN Utils\bin`. Remove the tools via **Installed apps**.
+For PEAK adapters, [install PCAN-Basic](#pcan-basic-dependency) separately.
+If you kept the DLL beside the old executables, move it to the new directory.
 
 ### macOS
 
-Install the Xcode Command Line Tools (`xcode-select --install`) and a Rust
-toolchain with Cargo (Rust 1.85 or later, for edition 2024), then build locally:
+Open the PKG for your chip and follow the prompts. The installer places
+the tools in `/Library/CyderCANUtils/bin` and adds a login path in
+`/etc/paths.d/cyder-can-utils`. Open a new Terminal window and run
 
 ```sh
-cargo build --release
-./target/release/canserver gsusb --list-adapters
+canserver --version
+canserver gsusb --list-adapters
 ```
 
 The gs_usb driver builds with bundled libusb on Apple Silicon and Intel Macs;
@@ -53,19 +71,19 @@ List both adapters, then use the IDs or unique serials from that output:
 
 ```sh
 # Terminal 1 (replace FIRST_ID with an actual listed ID)
-./target/release/canserver gsusb --device FIRST_ID --name can0 --bitrate 500000
+canserver gsusb --device FIRST_ID --name can0 --bitrate 500000
 # Terminal 2
-./target/release/canserver gsusb --device SECOND_ID --name can1 --bitrate 500000
+canserver gsusb --device SECOND_ID --name can1 --bitrate 500000
 # Terminal 3
-./target/release/candump can1
+candump can1
 # Terminal 4, on an isolated, connected and terminated CAN test bus
-./target/release/cansend can0 123#11223344
+cansend can0 123#11223344
 ```
 
 Use the bitrate of your CAN bus on both servers. For serial firmware:
 
 ```sh
-./target/release/canserver slcan --channel /dev/cu.usbmodemXXXX --name can0 --bitrate 500000
+canserver slcan --channel /dev/cu.usbmodemXXXX --name can0 --bitrate 500000
 ```
 
 On macOS the tools use Unix sockets in `/tmp/win-can-utils-<uid>/`; clients
@@ -287,20 +305,12 @@ By submitting a contribution, you agree it will be dual-licensed under the same 
 ### Install from Source (Cargo)
 ```
 cd cyder-can-utils
-cargo install --path .
+cargo install --locked --path .
 ```
 
-### Generating an MSI Installer
+### Desktop builds and releases
 
-1. Install cargo-wix:  
-```
-cargo install cargo-wix
-```
-2. Download WiX3 binaries from: https://github.com/wixtoolset/wix3/releases  
-- Extract (e.g., `C:\Program Files\WiX Toolset v4.0\bin\`)  
-- Add the bin directory to your **PATH** environment variable  
-
-3. Generate the MSI file:  
-```
-cargo wix
-```
+Use **Actions → Prepare desktop release → Run workflow** for downloadable
+packages or a draft release. Publishing requires a separate manual step.
+For prerequisites, verification, signing and local builds, see the
+[desktop release guide](docs/desktop-releases.md).
